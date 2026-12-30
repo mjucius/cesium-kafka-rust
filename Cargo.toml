@@ -1,0 +1,53 @@
+[package]
+name = "cesium-kafka"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Delayed message relay for Apache Kafka with exactly-once delivery"
+license = "MIT"
+repository = "https://github.com/mjucius/cesium-kafka-rust"
+publish = false
+
+[lib]
+name = "cesium_kafka"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cesium-kafka"
+path = "src/main.rs"
+
+[features]
+default = ["tls", "zstd"]
+# TLS plus SASL PLAIN, SCRAM and OAUTHBEARER, linked against the system OpenSSL.
+tls = ["rdkafka-sys/ssl"]
+# As `tls`, with OpenSSL built from source and linked statically.
+tls-vendored = ["rdkafka-sys/ssl-vendored"]
+# SASL GSSAPI (Kerberos). Needs the Cyrus SASL development files.
+gssapi = ["rdkafka-sys/gssapi"]
+zstd = ["rdkafka-sys/zstd"]
+# Test-only: kills the process at a named transaction step. Never enable in a release build.
+crashpoints = []
+
+[dependencies]
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+log = { version = "0.4", features = ["std"] }
+rdkafka-sys = { version = "=4.11.1", features = ["cmake-build"] }
+signal-hook = { version = "0.4", default-features = false }
+yaml-rust2 = { version = "0.13", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+
+[profile.bench]
+debug = true
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+too_many_arguments = "allow"
+type_complexity = "allow"
