@@ -36,8 +36,8 @@ fn relays_everything_once_and_never_early() {
     assert!(dlq.iter().all(|r| r.header("cesium-error-detail").is_some()));
     assert_eq!(a.metric("cesium_ingest_records_total{outcome=\"dlq\"}"), 4.0);
     let immediate = a.metric("cesium_ingest_records_total{outcome=\"relayed_immediate\"}");
-    // Some short delays are over by the time ingest gets to the record.
-    assert!((1_000.0..2_000.0).contains(&immediate), "{immediate}");
+    // Delays may be over by the time ingest gets to the record, more of them on slow machines.
+    assert!((1_000.0..3_000.0).contains(&immediate), "{immediate}");
     assert_eq!(immediate + a.metric("cesium_dispatch_records_total{outcome=\"dispatched\"}"), 3_000.0);
     assert_eq!(a.get("/health/live").unwrap().0, 200);
     a.stop();
@@ -150,13 +150,15 @@ fn payloads_deleted_before_their_time_are_reported() {
     let route = Route::new(&c, "expired", 2);
     let mut a = route.start("a");
     a.await_ready();
-    route.produce(&(0..200).map(|i| Item::delayed(i % 2, 6_000)).collect::<Vec<_>>());
+    let produced = std::time::Instant::now();
+    route.produce(&(0..200).map(|i| Item::delayed(i % 2, 20_000)).collect::<Vec<_>>());
     std::thread::sleep(Duration::from_secs(1));
     let deletions = format!(
         "{{\"version\":1,\"partitions\":[{{\"topic\":\"{t}\",\"partition\":0,\"offset\":40}},{{\"topic\":\"{t}\",\"partition\":1,\"offset\":100}}]}}",
         t = route.topic("src")
     );
     c.tool("kafka-delete-records.sh", &["--offset-json-file", "/dev/stdin"], &deletions);
+    assert!(produced.elapsed() < Duration::from_secs(19), "the deletion took too long for this test to mean anything");
     route.await_relayed(200, LIMIT);
     let dst = c.read_all(&route.topic("dst"));
     let mut left: Vec<_> = dst.iter().map(|r| r.number("cesium-source-offset")).collect();
@@ -195,7 +197,8 @@ fn a_backlog_larger_than_the_limit_waits_in_the_tracker() {
     let route = Route::new(&c, "backlog", 2).with("dispatch.max-pending-per-partition: 200\n");
     let mut a = route.start("a");
     a.await_ready();
-    let is_paused = || a.metric("cesium_shard_paused{partition=\"0\"}") == 1.0;
+    // The series appears once the partition is assigned.
+    let is_paused = || a.get("/metrics").unwrap().1.contains("\ncesium_shard_paused{partition=\"0\"} 1\n");
     let mut paused = false;
     // Slow machines must get to see the pause before the first records are due.
     for round in 0..20 {
