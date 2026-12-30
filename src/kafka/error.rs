@@ -12,6 +12,7 @@ pub mod code {
     pub const STATE: i32 = -172;
     pub const TIMED_OUT_QUEUE: i32 = -166;
     pub const OUTDATED: i32 = -167;
+    pub const INVALID_ARG: i32 = -186;
     pub const FATAL: i32 = -150;
     pub const AUTHENTICATION: i32 = -169;
     pub const MAX_POLL_EXCEEDED: i32 = -147;

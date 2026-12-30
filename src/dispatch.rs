@@ -18,7 +18,7 @@ use crate::tracker::sidecar::{Binding, Cursor};
 use crate::tracker::wire::{self, CompletionReason, Decoded};
 use crate::txn::{Failure, NO_INDEX, Outgoing, Rejected, Target, Txn, is_fatal};
 use crate::util::{backoff_ms, now_ms};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -29,6 +29,8 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Tracker records taken in one go before entries that are due get their turn.
 const INTAKE_MAX: usize = 50_000;
+/// How many batches are planned together when that many entries are due.
+const WINDOW_BATCHES: usize = 8;
 const GAUGE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Recovery progress of one partition, for the health endpoint.
@@ -121,6 +123,8 @@ pub struct Dispatch {
     throttle: Throttle,
     stop: Arc<AtomicBool>,
     parts: BTreeMap<i32, Part>,
+    /// Batches taken from the index but not dispatched yet. Empty outside of `drain`.
+    window: VecDeque<Vec<Entry>>,
     registry: Arc<Registry>,
     counters: Counters,
     board: RecoveryBoard,
@@ -179,6 +183,7 @@ impl Dispatch {
             throttle: Throttle::default(),
             stop,
             parts: BTreeMap::new(),
+            window: VecDeque::new(),
             counters: Counters {
                 dispatched: records("dispatched"),
                 expired: records("payload_expired"),
@@ -385,6 +390,9 @@ impl Dispatch {
     }
 
     fn forget(&mut self, partition: i32) {
+        for batch in &mut self.window {
+            batch.retain(|e| e.partition != partition);
+        }
         if let Some(mut part) = self.parts.remove(&partition) {
             self.counters.collect(&mut part);
         }
@@ -453,10 +461,27 @@ impl Dispatch {
     }
 
     fn drain(&mut self) -> Result<(), Failure> {
+        let result = self.drain_window();
+        let left: Vec<Entry> = self.window.drain(..).flatten().collect();
+        self.restore(&left);
+        result
+    }
+
+    fn drain_window(&mut self) -> Result<(), Failure> {
         let started = Instant::now();
         while !self.stopping() && started.elapsed() < self.drain_slice {
-            let batch = self.next_batch();
-            if batch.is_empty() || !self.dispatch(batch)? {
+            if self.window.is_empty() {
+                self.fill_window();
+            }
+            let Some(batch) = self.window.pop_front() else { break };
+            let now = now_ms();
+            let resting = |e: &Entry| self.parts.get(&e.partition).expect("owned").penalty_until > now;
+            let (resting, batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(resting);
+            self.restore(&resting);
+            if batch.is_empty() {
+                continue;
+            }
+            if !self.dispatch(batch)? {
                 break;
             }
             self.pace.beat();
@@ -465,10 +490,34 @@ impl Dispatch {
         Ok(())
     }
 
+    /// Takes the next batch, or several at once while there is a backlog. Those share the entries
+    /// by source offset, so that one pass over the source serves them all. Otherwise each batch of
+    /// a backlog with scattered offsets would read most of the source again.
+    fn fill_window(&mut self) {
+        let careful = self.relay.careful();
+        let size = if careful { self.batch_max_entries.min(100) } else { self.batch_max_entries };
+        let mut due = self.take_due(if careful { size } else { size.saturating_mul(WINDOW_BATCHES) });
+        let batches = due.len().div_ceil(size.max(1));
+        if batches <= 1 {
+            self.window.extend((!due.is_empty()).then_some(due));
+            return;
+        }
+        due.sort_unstable_by_key(|e| (e.partition, e.row.source_offset));
+        self.window.resize_with(batches, Vec::new);
+        let mut counts: BTreeMap<i32, usize> = BTreeMap::new();
+        for e in &due {
+            *counts.entry(e.partition).or_default() += 1;
+        }
+        let mut place = (i32::MIN, 0);
+        for e in due {
+            place = if place.0 == e.partition { (place.0, place.1 + 1) } else { (e.partition, 0) };
+            self.window[place.1 * batches / counts[&e.partition]].push(e);
+        }
+    }
+
     /// Takes due entries across all partitions, soonest first.
-    fn next_batch(&mut self) -> Vec<Entry> {
+    fn take_due(&mut self, max: usize) -> Vec<Entry> {
         let now = now_ms();
-        let max = if self.relay.careful() { self.batch_max_entries.min(100) } else { self.batch_max_entries };
         let mut batch = Vec::new();
         while batch.len() < max {
             let (mut best, mut second) = (None, i64::MAX);

@@ -2,14 +2,16 @@
 //!
 //! Records that lie close together are read as one stream by a client with large fetches. Records
 //! that are far apart are each sought by a second client with small fetches, so that a scattered
-//! batch does not pull megabytes per record. Within a client all partitions are read at once.
+//! batch does not pull megabytes per record. Within a client all partitions are read at once, each
+//! into a queue of its own. A queue that nobody empties fills up to its limit and then rests, so
+//! what was read ahead for one partition is still there for the next batch.
 
 use crate::kafka::props::Settings;
-use crate::kafka::{Admin, Consumer, Error, Headers, Msg, Offset, Polled, Spec, code};
+use crate::kafka::{Admin, Consumer, Error, Headers, Msg, Offset, PartitionQueue, Polled, Spec, code};
 use crate::logging::Throttle;
 use crate::metrics::{Counter, Gauge, Histogram, Registry};
 use crate::txn::{Failure, is_fatal};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -65,21 +67,26 @@ pub struct Want {
 }
 
 struct Reader {
-    /// Received but not wanted yet, in offset order, ending just before `next`.
-    stash: VecDeque<Msg>,
-    /// The next offset the client will hand out.
+    queue: PartitionQueue,
+    /// Taken from the queue but beyond what was wanted at the time, with the offset from which on
+    /// it is known to be the first record.
+    held: Option<(i64, Msg)>,
+    /// The next offset the queue will hand out.
     next: i64,
-    /// Must be sought before it yields anything.
-    parked: bool,
     used: Instant,
+}
+
+impl Reader {
+    /// The first offset that can still be had without going back.
+    fn covers(&self) -> i64 {
+        self.held.as_ref().map_or(self.next, |h| h.0)
+    }
 }
 
 struct Lane {
     consumer: Consumer,
     readers: HashMap<i32, Reader>,
-    stashed: usize,
-    stash_max: usize,
-    /// Reading on is cheaper than seeking over a gap of up to this many bytes.
+    /// Reading on is cheaper than jumping over a gap of up to this many bytes.
     gap_bytes: u64,
 }
 
@@ -95,7 +102,6 @@ const SPARSE: usize = 1;
 /// A reader not used for this long is given up, along with what the client has read ahead for it.
 const IDLE: Duration = Duration::from_secs(1);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Fetcher {
     topic: String,
@@ -123,12 +129,12 @@ impl Fetcher {
         ] {
             small.properties.insert(key.into(), value.into());
         }
-        let lane = |settings: &Settings, stash_max, gap_bytes| -> Result<Lane, Error> {
-            Ok(Lane { consumer: Consumer::new(settings, false)?, readers: HashMap::new(), stashed: 0, stash_max, gap_bytes })
+        let lane = |settings: &Settings, gap_bytes| -> Result<Lane, Error> {
+            Ok(Lane { consumer: Consumer::new(settings, false)?, readers: HashMap::new(), gap_bytes })
         };
         Ok(Fetcher {
             topic: topic.to_owned(),
-            lanes: [lane(settings, 16 << 20, 1 << 20)?, lane(&small, 0, 64 << 10)?],
+            lanes: [lane(settings, 1 << 20)?, lane(&small, 64 << 10)?],
             admin,
             average_bytes: 1_024,
             timeout,
@@ -185,6 +191,8 @@ impl Fetcher {
         let partitions = pass.partitions().max(1) as u32;
         let patience = (self.timeout / partitions).max(self.stall_floor).min(self.timeout);
         let mut progress = Instant::now();
+        let mut keys: Vec<(usize, i32)> = runs.keys().copied().collect();
+        let mut turn = 0;
         while !runs.is_empty() && pass.bytes < max_bytes {
             if stop.load(Ordering::Relaxed) {
                 return Err(Failure::Retry { cause: "stopping".into(), detail: "stopped during a payload fetch".into() });
@@ -193,27 +201,47 @@ impl Fetcher {
                 self.recheck(&mut runs, pass)?;
                 break;
             }
-            let active = |lane| runs.values().any(|r| r.lane == lane);
-            let both = active(DENSE) && active(SPARSE);
-            for lane in [DENSE, SPARSE] {
-                if !runs.values().any(|r| r.lane == lane) {
-                    continue;
-                }
-                let wait = Duration::from_millis(if both { 1 } else { 50 });
-                // Take what is there without going back to the other lane for every record.
-                let mut event = self.lanes[lane].consumer.poll(wait);
-                for _ in 0..1_000 {
-                    let Some(e) = event else { break };
-                    if self.handle(lane, e, &mut runs, pass, max_bytes)? {
-                        progress = Instant::now();
-                    }
-                    if pass.bytes >= max_bytes || !runs.values().any(|r| r.lane == lane) {
-                        break;
-                    }
-                    event = self.lanes[lane].consumer.poll(Duration::ZERO);
+            // Take what is there, partition by partition.
+            keys.retain(|k| runs.contains_key(k));
+            let mut moved = false;
+            for (lane, partition) in &keys {
+                let mut wait = Duration::ZERO;
+                while pass.bytes < max_bytes && runs.contains_key(&(*lane, *partition)) {
+                    let Some(event) = self.poll(*lane, *partition, wait) else { break };
+                    moved |= self.handle(*lane, *partition, event, &mut runs, pass, max_bytes)?;
+                    wait = Duration::ZERO;
                 }
             }
+            if moved {
+                progress = Instant::now();
+                continue;
+            }
+            // Wait on one of them in turn. The others keep filling meanwhile.
+            for lane in [DENSE, SPARSE] {
+                // Errors that concern the whole client.
+                if let Some(Polled::Error(_, e)) = self.lanes[lane].consumer.poll(Duration::ZERO) {
+                    self.note(&e)?;
+                }
+            }
+            turn += 1;
+            let Some((lane, partition)) = keys.get(turn % keys.len().max(1)).copied().filter(|k| runs.contains_key(k)) else { continue };
+            if let Some(event) = self.poll(lane, partition, Duration::from_millis(2))
+                && self.handle(lane, partition, event, &mut runs, pass, max_bytes)? {
+                    progress = Instant::now();
+                }
         }
+        Ok(())
+    }
+
+    fn poll(&self, lane: usize, partition: i32, wait: Duration) -> Option<Polled> {
+        self.lanes[lane].readers.get(&partition)?.queue.poll(wait)
+    }
+
+    fn note(&mut self, e: &Error) -> Result<(), Failure> {
+        if is_fatal(e) {
+            return Err(Failure::of("reading payloads", e));
+        }
+        self.throttle.log(e.code, format_args!("reading payloads: {e}"));
         Ok(())
     }
 
@@ -228,8 +256,7 @@ impl Fetcher {
             let bytes_per_want = (last - first) as u64 * self.average_bytes / len as u64;
             let dense = &self.lanes[DENSE];
             let follows = dense.readers.get(&partition).is_some_and(|r| {
-                let covered = r.stash.front().map_or(r.next, Msg::offset);
-                covered <= first && (first - r.next).max(0) as u64 * self.average_bytes <= dense.gap_bytes
+                r.covers() <= first && (first - r.next).max(0) as u64 * self.average_bytes <= dense.gap_bytes
             });
             let lane = if bytes_per_want <= 64 << 10 && (len > 1 || follows) { DENSE } else { SPARSE };
             runs.push(Run { lane, partition, left: from..from + len });
@@ -238,32 +265,24 @@ impl Fetcher {
         runs
     }
 
-    /// Serves a run from what has been read already, and gets the rest moving if there is any.
+    /// Gets a run going. Returns `None` if there is nothing left to wait for.
     fn start(&mut self, mut run: Run, pass: &mut Pass, max_bytes: usize) -> Result<Option<Run>, Failure> {
-        let lane = &mut self.lanes[run.lane];
         let first = pass.want(run.left.start).offset;
+        let lane = &mut self.lanes[run.lane];
         let Some(reader) = lane.readers.get_mut(&run.partition) else {
+            let queue = lane.consumer.split_off(&self.topic, run.partition).map_err(|e| Failure::of("opening a source partition", &e))?;
             let at = Offset::new(run.partition, first);
             lane.consumer.assign_more(&self.topic, [at]).map_err(|e| Failure::of("assigning a source partition", &e))?;
-            let reader = Reader { stash: VecDeque::new(), next: first, parked: false, used: Instant::now() };
-            lane.readers.insert(run.partition, reader);
+            lane.readers.insert(run.partition, Reader { queue, held: None, next: first, used: Instant::now() });
             return Ok(Some(run));
         };
         reader.used = Instant::now();
-        if reader.stash.front().is_some_and(|m| m.offset() > first) {
-            lane.stashed -= reader.stash.drain(..).map(|m| size(&m)).sum::<usize>();
-            reader.parked = true;
+        if let Some((from, m)) = reader.held.take_if(|h| h.0 <= first && first <= h.1.offset()) {
+            Self::take(reader, from, m, &mut run.left, pass, &mut self.average_bytes)?;
         }
-        while !run.left.is_empty() && pass.bytes < max_bytes {
-            let Some(m) = reader.stash.front() else { break };
-            if m.offset() <= pass.want(run.left.end - 1).offset {
-                let m = reader.stash.pop_front().expect("front");
-                lane.stashed -= size(&m);
-                pass.accept(&mut run.left, &m, &mut self.average_bytes)?;
-            } else {
-                // Everything wanted lies before this one, so what is left is not in the log.
-                pass.gone_before(&mut run.left, m.offset());
-            }
+        // One that was not taken is behind or ahead of its time. Past this point it would be stale.
+        if !run.left.is_empty() {
+            reader.held = None;
         }
         if run.left.is_empty() || pass.bytes >= max_bytes {
             return Ok(None);
@@ -272,102 +291,82 @@ impl Fetcher {
         Ok(Some(run))
     }
 
-    /// Makes sure that the client gets to the run's next record soon.
+    /// Accepts a record for a run, or keeps it if it lies beyond everything wanted.
+    fn take(reader: &mut Reader, from: i64, m: Msg, left: &mut Range<usize>, pass: &mut Pass, average: &mut u64) -> Result<(), Failure> {
+        let last = pass.want(left.end - 1).offset;
+        pass.accept(left, &m, average)?;
+        if m.offset() > last {
+            reader.held = Some((from.max(last + 1), m));
+        }
+        Ok(())
+    }
+
+    /// Makes sure that the run's next record is on its way.
     fn aim(&mut self, run: &Run, pass: &Pass) -> Result<(), Failure> {
         let lane = &mut self.lanes[run.lane];
         let reader = lane.readers.get_mut(&run.partition).expect("started");
         let want = pass.want(run.left.start).offset;
-        let gap = (want - reader.next).max(0) as u64 * self.average_bytes;
-        if !reader.parked && want >= reader.next && gap <= lane.gap_bytes {
+        if want >= reader.next && (want - reader.next) as u64 * self.average_bytes <= lane.gap_bytes {
             return Ok(());
         }
+        // Assigning again takes effect at once. A seek may wait up to a second while the client
+        // rests, and the records from before it would have to be told apart.
         let topic = &self.topic;
-        let at = [Offset::new(run.partition, want)];
+        reader.held = None;
+        lane.consumer.unassign(topic, run.partition).map_err(|e| Failure::of("releasing a source partition", &e))?;
+        while reader.queue.poll(Duration::ZERO).is_some() {}
+        lane.consumer.assign_more(topic, [Offset::new(run.partition, want)]).map_err(|e| Failure::of("assigning a source partition", &e))?;
         reader.next = want;
-        if !reader.parked {
-            let failed = lane.consumer.seek(topic, &at, CLIENT_TIMEOUT).map_err(|e| Failure::of("seeking", &e))?;
-            if failed.is_empty() {
-                return Ok(());
-            }
-        }
-        // Assigning again starts at once, unlike a resume, and works from any state.
-        lane.consumer.unassign_fully(topic, run.partition).map_err(|e| Failure::of("releasing a source partition", &e))?;
-        lane.consumer.assign_more(topic, at).map_err(|e| Failure::of("assigning a source partition", &e))?;
-        reader.parked = false;
         Ok(())
     }
 
-    /// Returns true if a run got further.
-    fn handle(&mut self, lane: usize, event: Polled, runs: &mut HashMap<(usize, i32), Run>, pass: &mut Pass, max_bytes: usize) -> Result<bool, Failure> {
+    /// Returns true if the run got further.
+    fn handle(&mut self, lane: usize, partition: i32, event: Polled, runs: &mut HashMap<(usize, i32), Run>, pass: &mut Pass, max_bytes: usize) -> Result<bool, Failure> {
+        let key = (lane, partition);
+        let Some(run) = runs.get_mut(&key) else { return Ok(false) };
+        let before = run.left.len();
+        let reader = self.lanes[lane].readers.get_mut(&partition).expect("started");
+        let mut aimless = false;
         match event {
             Polled::Message(m) => {
-                let partition = m.partition();
-                let l = &mut self.lanes[lane];
-                let Some(reader) = l.readers.get_mut(&partition) else { return Ok(false) };
-                reader.next = m.offset() + 1;
-                let Some(run) = runs.get_mut(&(lane, partition)) else {
-                    // Read ahead. Keep it if there is room, else stop reading this partition.
-                    if !reader.parked && l.stashed + size(&m) <= l.stash_max {
-                        l.stashed += size(&m);
-                        reader.stash.push_back(m);
-                    } else if !reader.parked {
-                        reader.next = m.offset();
-                        reader.parked = true;
-                        l.consumer.pause(&self.topic, &[partition]).map_err(|e| Failure::of("pausing", &e))?;
-                    }
-                    return Ok(false);
-                };
-                pass.accept(&mut run.left, &m, &mut self.average_bytes)?;
-                if run.left.is_empty() {
-                    reader.used = Instant::now();
-                    runs.remove(&(lane, partition));
-                } else if pass.bytes < max_bytes {
-                    let run = Run { left: run.left.clone(), ..*run };
-                    self.aim(&run, pass)?;
-                }
-                Ok(true)
+                let from = std::mem::replace(&mut reader.next, m.offset() + 1);
+                Self::take(reader, from, m, &mut run.left, pass, &mut self.average_bytes)?;
+                reader.used = Instant::now();
             }
-            Polled::End(p, end) => {
-                let Some(reader) = self.lanes[lane].readers.get_mut(&p.partition) else { return Ok(false) };
+            Polled::End(_, end) => {
                 reader.next = end.max(reader.next);
-                let Some(run) = runs.get_mut(&(lane, p.partition)) else { return Ok(false) };
-                let before = run.left.len();
                 pass.gone_before(&mut run.left, end);
-                let moved = run.left.len() < before;
-                if run.left.is_empty() {
-                    runs.remove(&(lane, p.partition));
-                }
-                Ok(moved)
+                // What is left lies beyond the end. More may be written.
+                aimless = true;
             }
-            Polled::Error(p, e) => {
-                if is_fatal(&e) {
-                    return Err(Failure::of("reading payloads", &e));
-                }
-                self.throttle.log(e.code, format_args!("reading payloads: {e}"));
-                let Some(p) = p else { return Ok(false) };
+            Polled::Error(_, e) => {
+                self.note(&e)?;
                 if !matches!(e.code, code::AUTO_OFFSET_RESET | code::OFFSET_OUT_OF_RANGE) {
                     return Ok(false);
                 }
-                if let Some(reader) = self.lanes[lane].readers.get_mut(&p.partition) {
-                    reader.parked = true;
-                }
-                let Some(run) = runs.get_mut(&(lane, p.partition)) else { return Ok(false) };
-                let found = self.admin.offsets(&self.topic, &[p.partition], Spec::Earliest, LOOKUP_TIMEOUT);
+                // The client has given up on the partition, so the next use must start it again.
+                reader_failed(&mut self.lanes[lane], partition);
+                let found = self.admin.offsets(&self.topic, &[partition], Spec::Earliest, LOOKUP_TIMEOUT);
                 let earliest = found.map_err(|e| Failure::of("looking up the earliest source offset", &e))?[0];
-                let before = run.left.len();
+                let run = runs.get_mut(&key).expect("present");
                 pass.gone_before(&mut run.left, earliest);
-                let moved = run.left.len() < before;
-                if run.left.is_empty() || !moved {
-                    // Without progress it is beyond the end, which only a later attempt can change.
-                    runs.remove(&(lane, p.partition));
-                } else {
-                    let run = Run { left: run.left.clone(), ..*run };
-                    self.aim(&run, pass)?;
+                if run.left.len() == before {
+                    // It is beyond the end, which only a later attempt can change.
+                    runs.remove(&key);
+                    return Ok(false);
                 }
-                Ok(moved)
             }
-            Polled::Rebalance(_) => Ok(false),
+            Polled::Rebalance(_) => return Ok(false),
         }
+        let run = &runs[&key];
+        let moved = run.left.len() < before;
+        if run.left.is_empty() {
+            runs.remove(&key);
+        } else if pass.bytes < max_bytes && !aimless {
+            let run = Run { left: run.left.clone(), ..*run };
+            self.aim(&run, pass)?;
+        }
+        Ok(moved)
     }
 
     /// Retention may be the reason that some records did not turn up.
@@ -393,10 +392,11 @@ impl Fetcher {
     fn release(&mut self, lane: usize, partition: i32) {
         let l = &mut self.lanes[lane];
         if let Some(r) = l.readers.remove(&partition) {
-            l.stashed -= r.stash.iter().map(size).sum::<usize>();
-            if let Err(e) = l.consumer.unassign_fully(&self.topic, partition) {
+            if let Err(e) = l.consumer.unassign(&self.topic, partition) {
                 log::warn!("releasing source partition {partition}: {e}");
             }
+            // Gives back what had been read ahead.
+            while r.queue.poll(Duration::ZERO).is_some() {}
         }
     }
 
@@ -409,10 +409,8 @@ impl Fetcher {
             for partition in idle.collect::<Vec<_>>() {
                 self.release(lane, partition);
             }
-            if self.lanes[lane].readers.is_empty() {
-                // Nothing is assigned, so this can only be an error to discard.
-                self.lanes[lane].consumer.poll(Duration::ZERO);
-            }
+            // Records have queues of their own, so this can only be an error to discard.
+            self.lanes[lane].consumer.poll(Duration::ZERO);
             readers += self.lanes[lane].readers.len();
         }
         self.readers_gauge.set(readers as f64);
@@ -420,6 +418,14 @@ impl Fetcher {
 
     pub fn is_idle(&self) -> bool {
         self.lanes.iter().all(|l| l.readers.is_empty())
+    }
+}
+
+/// Marks a reader so that the next record is approached afresh.
+fn reader_failed(lane: &mut Lane, partition: i32) {
+    if let Some(r) = lane.readers.get_mut(&partition) {
+        r.held = None;
+        r.next = i64::MAX;
     }
 }
 

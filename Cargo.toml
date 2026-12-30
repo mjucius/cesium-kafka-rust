@@ -31,7 +31,8 @@ crashpoints = []
 [dependencies]
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 log = { version = "0.4", features = ["std"] }
-rdkafka-sys = { version = "=4.11.1", features = ["cmake-build"] }
+mimalloc = { version = "3.7.3", features = ["override", "secure_basic"] }
+rdkafka-sys = { version = "=4.11.1", features = ["cmake-build", "libz-static"] }
 signal-hook = { version = "0.4", default-features = false }
 yaml-rust2 = { version = "0.13", default-features = false }
 
@@ -40,6 +41,10 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = "symbols"
+
+[[bench]]
+name = "compare"
+harness = false
 
 [profile.bench]
 debug = true

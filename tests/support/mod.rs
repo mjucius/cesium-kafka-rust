@@ -242,7 +242,7 @@ impl Route {
         self.sent.load(Ordering::SeqCst) as usize
     }
 
-    fn config(&self, instance: &str, port: u16) -> PathBuf {
+    pub fn config(&self, instance: &str, port: u16) -> PathBuf {
         let mut keys = BTreeMap::new();
         let base = format!(
             "application-id: {app}\ninstance-id: {instance}\nkafka.properties: {{bootstrap.servers: \"{b}\", max.request.size: 2000000}}\n\

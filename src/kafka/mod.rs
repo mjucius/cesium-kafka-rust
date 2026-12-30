@@ -21,7 +21,7 @@ pub mod props;
 mod tpl;
 
 pub use admin::{Admin, Spec, TopicFacts};
-pub use consumer::{Consumer, GroupMetadata, HeaderView, Headers, Msg, Polled, Rebalance};
+pub use consumer::{Consumer, GroupMetadata, HeaderView, Headers, Msg, PartitionQueue, Polled, Rebalance};
 pub use error::{Error, code};
 pub use producer::{Failure, Producer, Record, Topic};
 pub use tpl::{Element, Offset, Partition};

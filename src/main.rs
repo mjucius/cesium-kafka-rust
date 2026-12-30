@@ -126,3 +126,6 @@ fn run(config: config::Config) -> Result<(), String> {
     log::info!("metrics and health on http://{address}");
     engine::run(&config, &health, &registry, &stop)
 }
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

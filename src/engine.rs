@@ -112,7 +112,33 @@ fn check(config: &Config, instance_id: &str) -> Result<(Facts, Config), String> 
         cap_batches(&mut config.kafka.ingest_producer, &config.kafka.properties, limit);
         cap_batches(&mut config.kafka.dispatch_producer, &config.kafka.properties, limit);
     }
+    bound_read_ahead(&mut config, facts.partitions);
     Ok((facts, config))
+}
+
+/// The client limits what it reads ahead per partition. These limits keep the total near a fixed
+/// size however many partitions there are. Settings from the configuration file win.
+fn bound_read_ahead(config: &mut Config, partitions: i32) {
+    let partitions = partitions.max(1) as usize;
+    let k = &mut config.kafka;
+    let shared = k.properties.clone();
+    // Per consumer: the most to hold in all, and the most per partition.
+    let consumers = [
+        (&mut k.ingest_consumer, 64 << 20, 16 << 20),
+        (&mut k.tracker_consumer, 32 << 20, 8 << 20),
+        (&mut k.seek_consumer, 32 << 20, 4 << 20),
+    ];
+    for (own, total, most) in consumers {
+        // A partition may hold its limit and one fetch on top.
+        let each: usize = (total / partitions / 2).clamp(64 << 10, most);
+        let fetch = ["max.partition.fetch.bytes", "fetch.message.max.bytes"];
+        let queued = ["queued.max.messages.kbytes"];
+        for (names, value) in [(&fetch[..], each.min(4 << 20)), (&queued[..], each >> 10)] {
+            if !names.iter().any(|n| own.0.contains_key(*n) || shared.0.contains_key(*n)) {
+                own.0.insert(names[0].into(), value.to_string());
+            }
+        }
+    }
 }
 
 fn cap_batches(own: &mut Properties, shared: &Properties, limit: usize) {
@@ -249,6 +275,19 @@ fn revalidate_forever(config: &Config, instance_id: &str, facts: &Facts, health:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_ahead_shrinks_with_the_number_of_partitions() {
+        let of = |partitions, extra: &str| {
+            let mut c = Config::sample(extra);
+            bound_read_ahead(&mut c, partitions);
+            let p = c.kafka.ingest_consumer.0;
+            (p["max.partition.fetch.bytes"].clone(), p["queued.max.messages.kbytes"].clone())
+        };
+        assert_eq!(of(1, ""), ("4194304".into(), "16384".into()));
+        assert_eq!(of(64, ""), ("524288".into(), "512".into()));
+        assert_eq!(of(10_000, ""), ("65536".into(), "64".into()));
+    }
 
     #[test]
     fn a_loop_that_stops_coming_round_ends_the_process() {

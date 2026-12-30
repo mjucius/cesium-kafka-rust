@@ -5,7 +5,7 @@ use super::props::Settings;
 use super::tpl::{Offset, Partition, Tpl, elements};
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, CString, c_void};
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::time::Duration;
@@ -76,27 +76,29 @@ impl Consumer {
         if message.is_null() {
             return self.next_event();
         }
-        let message = Msg { ptr: message, _owner: self.native.clone() };
-        // SAFETY: the message is live.
-        let polled = match unsafe { ffi::message_error(message.ptr) } {
-            0 => Polled::Message(message),
-            code::PARTITION_EOF => {
-                let p = message.source()?;
-                Polled::End(p, message.offset())
-            },
-            code => {
-                let detail = message.value().map(|v| String::from_utf8_lossy(v).into_owned());
-                let mut error = detail.map_or_else(|| Error::from_code(code), |d| Error::new(code, d));
-                error.fatal |= self.fatal_error().is_some();
-                Polled::Error(message.source(), error)
-            }
-        };
+        let polled = classify(Msg { ptr: message, _owner: self.native.clone() })?;
         // A rebalance served by this same call comes first: it happened before the message.
         if let Some(event) = self.next_event() {
             self.held.replace(Some(polled));
             return Some(event);
         }
         Some(polled)
+    }
+
+    /// Gives a partition a queue of its own: from now on `poll` no longer returns its records. The
+    /// client reads ahead into it up to the configured limits and then waits for it to be emptied.
+    pub fn split_off(&self, topic: &str, partition: i32) -> Result<PartitionQueue, Error> {
+        let name = CString::new(topic).map_err(|_| Error::new(code::INVALID_ARG, "NUL in a topic name"))?;
+        // SAFETY: live handle and name. The queue is owned by the wrapper, which keeps the client
+        // alive. A null target ends the forwarding to the consumer's own queue.
+        unsafe {
+            let queue = ffi::rd_kafka_queue_get_partition(self.rk(), name.as_ptr(), partition);
+            if queue.is_null() {
+                return Err(Error::from_code(code::UNKNOWN_TOPIC_OR_PART));
+            }
+            ffi::rd_kafka_queue_forward(queue, std::ptr::null_mut());
+            Ok(PartitionQueue { ptr: queue, owner: self.native.clone() })
+        }
     }
 
     fn next_event(&self) -> Option<Polled> {
@@ -157,15 +159,9 @@ impl Consumer {
         unsafe { Error::take(ffi::rd_kafka_incremental_assign(self.rk(), list.0)) }
     }
 
-    /// Removes one partition for good. A pause would otherwise outlast the assignment and silence
-    /// the next one.
-    pub fn unassign_fully(&self, topic: &str, partition: i32) -> Result<(), Error> {
-        self.resume(topic, &[partition])?;
-        self.assign_less(topic, &[partition])
-    }
-
-    fn assign_less(&self, topic: &str, partitions: &[i32]) -> Result<(), Error> {
-        let list = Tpl::partitions(topic, partitions)?;
+    /// Takes a partition out of the assignment. For consumers that do not subscribe.
+    pub fn unassign(&self, topic: &str, partition: i32) -> Result<(), Error> {
+        let list = Tpl::partitions(topic, &[partition])?;
         // SAFETY: as above.
         unsafe { Error::take(ffi::rd_kafka_incremental_unassign(self.rk(), list.0)) }
     }
@@ -222,6 +218,45 @@ impl Drop for Consumer {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// The records of one partition. See [`Consumer::split_off`].
+pub struct PartitionQueue {
+    ptr: *mut ffi::rd_kafka_queue_t,
+    owner: Rc<Native<Shared>>,
+}
+
+impl PartitionQueue {
+    pub fn poll(&self, timeout: Duration) -> Option<Polled> {
+        // SAFETY: live queue. A returned message is owned by `Msg`, which keeps the client alive.
+        let message = unsafe { ffi::rd_kafka_consume_queue(self.ptr, ffi::millis(timeout)) };
+        if message.is_null() { None } else { classify(Msg { ptr: message, _owner: self.owner.clone() }) }
+    }
+}
+
+impl Drop for PartitionQueue {
+    fn drop(&mut self) {
+        // SAFETY: owned.
+        unsafe { ffi::rd_kafka_queue_destroy(self.ptr) };
+    }
+}
+
+/// Tells records from the errors and events that arrive in the same form.
+fn classify(message: Msg) -> Option<Polled> {
+    // SAFETY: the message is live.
+    Some(match unsafe { ffi::message_error(message.ptr) } {
+        0 => Polled::Message(message),
+        code::PARTITION_EOF => {
+            let p = message.source()?;
+            Polled::End(p, message.offset())
+        }
+        code => {
+            let detail = message.value().map(|v| String::from_utf8_lossy(v).into_owned());
+            let mut error = detail.map_or_else(|| Error::from_code(code), |d| Error::new(code, d));
+            error.fatal |= fatal_error(message._owner.handle).is_some();
+            Polled::Error(message.source(), error)
+        }
+    })
 }
 
 fn checked(list: &Tpl) -> Result<Vec<Offset>, Error> {

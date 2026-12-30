@@ -364,24 +364,19 @@ const CONSUMER_DEFAULTS: &[(&str, &str)] = &[
     ("fetch.queue.backoff.ms", "5"),
 ];
 
+/// The byte limits for reading ahead depend on the number of partitions: see the engine.
 fn defaults(client: Client) -> &'static [(&'static str, &'static str)] {
     match client {
         Client::IngestConsumer => &[
-            ("max.partition.fetch.bytes", "4194304"),
-            ("queued.max.messages.kbytes", "32768"),
-            ("queued.min.messages", "20000"),
+            ("queued.min.messages", "100000"),
         ],
         Client::TrackerConsumer => &[
-            ("max.partition.fetch.bytes", "1048576"),
-            ("queued.max.messages.kbytes", "16384"),
-            ("queued.min.messages", "50000"),
+            ("queued.min.messages", "100000"),
             // An empty fetch marks the end of a replay, and a seek waits for the fetch before it.
             ("fetch.wait.max.ms", "100"),
         ],
         Client::SeekConsumer => &[
-            ("max.partition.fetch.bytes", "4194304"),
-            ("queued.max.messages.kbytes", "32768"),
-            ("queued.min.messages", "20000"),
+            ("queued.min.messages", "100000"),
             // A fetch with nothing to return yet would delay the seek that follows it.
             ("fetch.wait.max.ms", "10"),
         ],
@@ -484,7 +479,7 @@ pub fn settings(config: &Config, client: Client, instance_id: &str) -> Settings 
             p.insert("receive.message.max.bytes".into(), (fetch.max(partition) + (1 << 20)).min(i32::MAX as u64).to_string());
         }
     }
-    let default_batch = if client == Client::TrackerConsumer { 50_000 } else { 10_000 };
+    let default_batch = if client == Client::TrackerConsumer { 50_000 } else { 25_000 };
     let max_poll_records =
         p.remove(MAX_POLL_RECORDS).and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(default_batch);
     p.entry("client.id".into()).or_insert_with(|| "cesium-kafka".into());
