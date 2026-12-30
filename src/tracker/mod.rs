@@ -1,5 +1,6 @@
-//! Scheduler state: the tracker topic's formats and the in-memory index built from it.
+//! The durable schedule: a compacted topic with one record per pending entry, and its index.
 
 pub mod index;
+pub mod replica;
 pub mod sidecar;
 pub mod wire;

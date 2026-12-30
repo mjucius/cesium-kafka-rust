@@ -375,6 +375,8 @@ fn defaults(client: Client) -> &'static [(&'static str, &'static str)] {
             ("max.partition.fetch.bytes", "1048576"),
             ("queued.max.messages.kbytes", "16384"),
             ("queued.min.messages", "50000"),
+            // An empty fetch marks the end of a replay, and a seek waits for the fetch before it.
+            ("fetch.wait.max.ms", "100"),
         ],
         Client::SeekConsumer => &[
             ("max.partition.fetch.bytes", "4194304"),
@@ -442,11 +444,10 @@ pub fn settings(config: &Config, client: Client, instance_id: &str) -> Settings 
         set("delivery.report.only.error", "true");
         // The client refuses timeouts that outlast the transaction.
         for key in ["socket.timeout.ms", "delivery.timeout.ms", "request.timeout.ms"] {
-            if let Some(v) = p.get_mut(key) {
-                if v.parse::<u128>().is_ok_and(|v| v > timeout) {
+            if let Some(v) = p.get_mut(key)
+                && v.parse::<u128>().is_ok_and(|v| v > timeout) {
                     *v = timeout.to_string();
                 }
-            }
         }
     } else if client != Client::Admin {
         set("enable.auto.commit", "false");
@@ -455,9 +456,12 @@ pub fn settings(config: &Config, client: Client, instance_id: &str) -> Settings 
         set("auto.offset.reset", "error");
         // The seek consumer names the group only because the client demands one. It never joins.
         set("group.id", &role);
-        if client == Client::SeekConsumer {
+        // The end-of-partition event is the only sign that the reader has passed transaction
+        // markers and aborted records, which are never handed out.
+        if client != Client::IngestConsumer {
             set("enable.partition.eof", "true");
-        } else {
+        }
+        if client != Client::SeekConsumer {
             if instance_id == config.instance_id {
                 set("group.instance.id", &format!("{role}.{instance_id}"));
             }

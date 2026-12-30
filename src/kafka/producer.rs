@@ -98,7 +98,7 @@ impl Producer {
         let args = [
             vu(V::RD_KAFKA_VTYPE_RKT, U { rkt: record.topic.ptr }),
             vu(V::RD_KAFKA_VTYPE_PARTITION, U { i32_: record.partition.unwrap_or(-1) }),
-            vu(V::RD_KAFKA_VTYPE_MSGFLAGS, U { i: ffi::RD_KAFKA_MSG_F_COPY as i32 }),
+            vu(V::RD_KAFKA_VTYPE_MSGFLAGS, U { i: ffi::RD_KAFKA_MSG_F_COPY }),
             vu(V::RD_KAFKA_VTYPE_KEY, U { mem: mem(record.key) }),
             vu(V::RD_KAFKA_VTYPE_VALUE, U { mem: mem(record.value) }),
             vu(V::RD_KAFKA_VTYPE_TIMESTAMP, U { i64_: record.timestamp.unwrap_or(0) }),

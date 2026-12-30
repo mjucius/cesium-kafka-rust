@@ -13,6 +13,7 @@ pub mod code {
     pub const TIMED_OUT_QUEUE: i32 = -166;
     pub const OUTDATED: i32 = -167;
     pub const FATAL: i32 = -150;
+    pub const AUTHENTICATION: i32 = -169;
     pub const MAX_POLL_EXCEEDED: i32 = -147;
     pub const AUTO_OFFSET_RESET: i32 = -140;
     pub const INVALID_DIFFERENT_RECORD: i32 = -138;
@@ -128,6 +129,7 @@ mod tests {
             (code::TIMED_OUT_QUEUE, "_TIMED_OUT_QUEUE"),
             (code::OUTDATED, "_OUTDATED"),
             (code::FATAL, "_FATAL"),
+            (code::AUTHENTICATION, "_AUTHENTICATION"),
             (code::MAX_POLL_EXCEEDED, "_MAX_POLL_EXCEEDED"),
             (code::AUTO_OFFSET_RESET, "_AUTO_OFFSET_RESET"),
             (code::INVALID_DIFFERENT_RECORD, "_INVALID_DIFFERENT_RECORD"),

@@ -562,7 +562,8 @@ impl Shard {
             }
             self.prepare(now);
             if self.calendar.due.is_empty() && self.calendar.late.is_empty() {
-                return self.calendar.next_bucket_start();
+                // Come back early enough to have the bucket sorted when its first entry is due.
+                return self.calendar.next_bucket_start().map(|at| at - LOAD_AHEAD_MS);
             }
         }
     }

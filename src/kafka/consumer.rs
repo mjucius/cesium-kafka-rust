@@ -31,8 +31,8 @@ pub enum Polled {
 
 struct Shared {
     events: RefCell<VecDeque<Rebalance>>,
-    /// Newly assigned partitions start paused at offset 0 instead of at the committed offset.
-    assign_paused: bool,
+    /// Newly assigned partitions start at the end instead of at the committed offset.
+    assign_at_end: bool,
 }
 
 pub struct Consumer {
@@ -42,10 +42,12 @@ pub struct Consumer {
 }
 
 impl Consumer {
-    /// `assign_paused`: do not fetch from newly assigned partitions until told where to start.
-    pub fn new(settings: &Settings, assign_paused: bool) -> Result<Self, Error> {
+    /// `assign_at_end`: the caller will seek newly assigned partitions to where they should start.
+    /// They wait at the end meanwhile. Pausing them would be more obvious, but the client takes up
+    /// to a second to act on a resume when nothing else is being fetched.
+    pub fn new(settings: &Settings, assign_at_end: bool) -> Result<Self, Error> {
         let callbacks = Callbacks { rebalance: Some(on_rebalance), delivery: None };
-        let native = create(settings, false, callbacks, Shared { events: RefCell::default(), assign_paused })?;
+        let native = create(settings, false, callbacks, Shared { events: RefCell::default(), assign_at_end })?;
         // SAFETY: a live consumer handle.
         Error::check(unsafe { ffi::rd_kafka_poll_set_consumer(native.handle) } as i32)?;
         Ok(Consumer { native: Rc::new(native), held: RefCell::new(None) })
@@ -78,9 +80,9 @@ impl Consumer {
         // SAFETY: the message is live.
         let polled = match unsafe { ffi::message_error(message.ptr) } {
             0 => Polled::Message(message),
-            code::PARTITION_EOF => match message.source() {
-                Some(p) => Polled::End(p, message.offset()),
-                None => return None,
+            code::PARTITION_EOF => {
+                let p = message.source()?;
+                Polled::End(p, message.offset())
             },
             code => {
                 let detail = message.value().map(|v| String::from_utf8_lossy(v).into_owned());
@@ -155,15 +157,28 @@ impl Consumer {
         unsafe { Error::take(ffi::rd_kafka_incremental_assign(self.rk(), list.0)) }
     }
 
-    pub fn assign_less(&self, topic: &str, partitions: &[i32]) -> Result<(), Error> {
+    /// Removes one partition for good. A pause would otherwise outlast the assignment and silence
+    /// the next one.
+    pub fn unassign_fully(&self, topic: &str, partition: i32) -> Result<(), Error> {
+        self.resume(topic, &[partition])?;
+        self.assign_less(topic, &[partition])
+    }
+
+    fn assign_less(&self, topic: &str, partitions: &[i32]) -> Result<(), Error> {
         let list = Tpl::partitions(topic, partitions)?;
         // SAFETY: as above.
         unsafe { Error::take(ffi::rd_kafka_incremental_unassign(self.rk(), list.0)) }
     }
 
     /// Moves partitions. Returns the ones that could not be moved yet.
-    pub fn seek(&self, topic: &str, offsets: impl IntoIterator<Item = Offset>, timeout: Duration) -> Result<Vec<(i32, Error)>, Error> {
-        let list = Tpl::of(topic, offsets)?;
+    pub fn seek(&self, topic: &str, offsets: &[Offset], timeout: Duration) -> Result<Vec<(i32, Error)>, Error> {
+        // A held message is from before the move.
+        self.held.borrow_mut().take_if(|h| match h {
+            Polled::Message(m) => offsets.iter().any(|o| o.partition == m.partition()),
+            Polled::End(p, _) => offsets.iter().any(|o| o.partition == p.partition),
+            _ => false,
+        });
+        let list = Tpl::of(topic, offsets.iter().cloned())?;
         // SAFETY: live handle and list. The returned error is owned by `take`.
         unsafe {
             Error::take(ffi::rd_kafka_seek_partitions(self.rk(), list.0, ffi::millis(timeout)))?;
@@ -238,9 +253,10 @@ unsafe extern "C" fn on_rebalance(rk: *mut ffi::Handle, code: i32, partitions: *
             let protocol = ffi::string(ffi::rd_kafka_rebalance_protocol(rk));
             let cooperative = protocol == "COOPERATIVE";
             let (event, result) = if code == ASSIGN {
-                if shared.assign_paused {
+                if shared.assign_at_end {
+                    const END: i64 = -1;
                     for i in 0..(*partitions).cnt {
-                        (*(*partitions).elems.offset(i as isize)).offset = 0;
+                        (*(*partitions).elems.offset(i as isize)).offset = END;
                     }
                 }
                 let result = if cooperative {
@@ -248,12 +264,7 @@ unsafe extern "C" fn on_rebalance(rk: *mut ffi::Handle, code: i32, partitions: *
                 } else {
                     Error::check(ffi::assign(rk, partitions))
                 };
-                let paused = if shared.assign_paused && (*partitions).cnt > 0 {
-                    Error::check(ffi::pause_partitions(rk, partitions))
-                } else {
-                    Ok(())
-                };
-                (Rebalance::Assigned(list), result.and(paused))
+                (Rebalance::Assigned(list), result)
             } else {
                 let lost = ffi::rd_kafka_assignment_lost(rk) != 0;
                 let result = if cooperative {
@@ -267,6 +278,8 @@ unsafe extern "C" fn on_rebalance(rk: *mut ffi::Handle, code: i32, partitions: *
                 log::error!("applying a rebalance failed: {e}");
             }
             shared.events.borrow_mut().push_back(event);
+            // Return from the poll now, not at the end of its timeout.
+            ffi::rd_kafka_yield(rk);
         }
     });
 }
@@ -328,7 +341,7 @@ impl Msg {
         const NOENT: i32 = -156;
         let mut headers = std::ptr::null_mut();
         match unsafe { ffi::message_headers(self.ptr, &mut headers) } {
-            0 => Ok(Some(HeaderView { ptr: headers, _message: PhantomData })),
+            0 => Ok(Some(HeaderView { ptr: headers, _owner: PhantomData })),
             NOENT => Ok(None),
             code => Err(Error::from_code(code)),
         }
@@ -338,14 +351,14 @@ impl Msg {
 #[derive(Clone, Copy)]
 pub struct HeaderView<'a> {
     ptr: *mut ffi::rd_kafka_headers_t,
-    _message: PhantomData<&'a Msg>,
+    _owner: PhantomData<&'a ()>,
 }
 
 impl<'a> HeaderView<'a> {
     pub fn iter(self) -> impl Iterator<Item = (&'a CStr, Option<&'a [u8]>)> {
         (0..).map_while(move |i| {
             let (mut name, mut value, mut size) = (std::ptr::null(), std::ptr::null(), 0);
-            // SAFETY: the headers belong to a message that lives for `'a`.
+            // SAFETY: the headers' owner lives for `'a`.
             unsafe {
                 if ffi::header_get_all(self.ptr, i, &mut name, &mut value, &mut size) != 0 {
                     return None;
@@ -375,6 +388,10 @@ impl Headers {
     pub fn new(capacity: usize) -> Self {
         // SAFETY: no preconditions.
         Headers(unsafe { ffi::rd_kafka_headers_new(capacity) })
+    }
+
+    pub fn view(&self) -> HeaderView<'_> {
+        HeaderView { ptr: self.0, _owner: PhantomData }
     }
 
     pub fn remove(&mut self, name: &CStr) {

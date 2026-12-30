@@ -4,7 +4,12 @@ use super::yaml::{self, Node};
 use super::*;
 
 /// Reserved names under the `CESIUM_` prefix. The last one belongs to the Java start script.
-const RESERVED: [&str; 2] = ["CESIUM_CONFIG", "CESIUM_KAFKA_OPTS"];
+const RESERVED: &[&str] = &[
+    "CESIUM_CONFIG",
+    "CESIUM_KAFKA_OPTS",
+    #[cfg(feature = "crashpoints")]
+    crate::crash::VARIABLE,
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
