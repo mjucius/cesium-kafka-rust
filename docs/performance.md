@@ -130,7 +130,10 @@ delivered early.
 | Start until ready | 0.30 to 0.42 s | 3.2 to 3.5 s |
 | Killed and restarted at once, until the first record goes out | 1.3 to 2.3 s | 33.2 to 33.4 s |
 
-Java waits for the transaction that the killed instance left open to time out.
+The Java delay is not the killed instance's open transaction, which is resolved at once. The dispatch
+loop's first poll may sleep for 30 s (`DEFAULT_MAX_POLL_TIMEOUT`), and partitions that are assigned
+during that poll are only recovered when it returns. With that limit at 500 ms in a test build, Java
+dispatched again after 2.9 s.
 
 ## Run it yourself
 
