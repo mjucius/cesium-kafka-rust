@@ -177,31 +177,36 @@ pub fn slow_lookups(cluster: &Cluster, delay: Duration) -> Cluster {
         }
         let _ = (from.shutdown(std::net::Shutdown::Both), to.shutdown(std::net::Shutdown::Both));
     }
-    std::thread::spawn(move || {
-        for client in listener.incoming() {
-            let (client, broker) = (client.unwrap(), TcpStream::connect(&bootstrap).unwrap());
-            let (to_client, from_broker) = (client.try_clone().unwrap(), broker.try_clone().unwrap());
-            let (real, mine) = (real.clone(), mine.clone());
-            std::thread::spawn(move || {
-                relay(client, broker, |request| {
-                    // API key, version, correlation id, client id.
-                    if request.starts_with(&LIST_OFFSETS) && request[8..].starts_with(b"\0\x04slow") {
-                        std::thread::sleep(delay);
-                    }
-                });
-            });
-            std::thread::spawn(move || {
-                // The broker states its own address, which would lead the client past this.
-                relay(from_broker, to_client, |response| {
-                    for at in 0..response.len().saturating_sub(real.len() - 1) {
-                        if response[at..].starts_with(&real) {
-                            response[at..at + real.len()].copy_from_slice(&mine);
+    // `localhost` may stand for either address, and a refused attempt costs time.
+    let sixth = TcpListener::bind(("::1", port)).ok();
+    for listener in std::iter::once(listener).chain(sixth) {
+        let (bootstrap, real, mine) = (bootstrap.clone(), real.clone(), mine.clone());
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let (client, broker) = (client.unwrap(), TcpStream::connect(&bootstrap).unwrap());
+                let (to_client, from_broker) = (client.try_clone().unwrap(), broker.try_clone().unwrap());
+                let (real, mine) = (real.clone(), mine.clone());
+                std::thread::spawn(move || {
+                    relay(client, broker, |request| {
+                        // API key, version, correlation id, client id.
+                        if request.starts_with(&LIST_OFFSETS) && request[8..].starts_with(b"\0\x04slow") {
+                            std::thread::sleep(delay);
                         }
-                    }
+                    });
                 });
-            });
-        }
-    });
+                std::thread::spawn(move || {
+                    // The broker states its own address, which would lead the client past this.
+                    relay(from_broker, to_client, |response| {
+                        for at in 0..response.len().saturating_sub(real.len() - 1) {
+                            if response[at..].starts_with(&real) {
+                                response[at..at + real.len()].copy_from_slice(&mine);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+    }
     Cluster { bootstrap: format!("{host}:{port}"), bin: cluster.bin.clone() }
 }
 

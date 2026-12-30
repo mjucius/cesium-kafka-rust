@@ -127,7 +127,7 @@ delivered early.
 
 | | Rust | Java |
 |---|---|---|
-| Start until ready | 0.30 to 0.41 s | 3.2 to 3.5 s |
+| Start until ready | 0.30 to 0.42 s | 3.2 to 3.5 s |
 | Killed and restarted at once, until the first record goes out | 1.3 to 2.3 s | 33.2 to 33.4 s |
 
 Java waits for the transaction that the killed instance left open to time out.
