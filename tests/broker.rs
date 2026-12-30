@@ -209,9 +209,50 @@ fn a_backlog_larger_than_the_limit_waits_in_the_tracker() {
     a.stop();
 }
 
-/// Freezes the broker in the middle of commits for longer than the client waits, so that commits
-/// end without an answer. Needs `CESIUM_TEST_FREEZE`, e.g. `docker kill -s {} kafka-it`.
-/// Stops the broker for everyone, so run it alone.
+/// Kills one implementation in the middle of its work and lets the other carry on, in both
+/// directions. Needs `CESIUM_TEST_JAVA`, the start script of the Java application.
+#[test]
+fn java_and_rust_can_take_over_from_each_other() {
+    let Some(c) = cluster() else { return };
+    let Ok(java) = std::env::var("CESIUM_TEST_JAVA") else {
+        return eprintln!("SKIPPED: set CESIUM_TEST_JAVA to the Java application's start script");
+    };
+    let route = Route::new(&c, "takeover", 3);
+    let items: Vec<Item> = (0..6_000)
+        .map(|i| if i % 5 == 0 { Item::plain(i % 3) } else { Item::delayed(i % 3, i64::from(i * 7919 % 20_000)) })
+        .collect();
+    for turn in ["java", "rust", "java", "rust"] {
+        let mut a = match turn {
+            "java" => route.launch(std::process::Command::new(&java), "a", &[]),
+            _ => route.start("a"),
+        };
+        a.await_ready();
+        route.produce(&items);
+        // An open transaction of the predecessor may have to time out first (10 s here).
+        let working = || {
+            let (_, metrics) = a.get("/metrics").unwrap();
+            let done = |l: &str| l.starts_with("cesium_dispatch_records_total{") && l.rsplit(' ').next().unwrap().parse::<f64>().unwrap() > 1_000.0;
+            metrics.lines().any(done)
+        };
+        let started = std::time::Instant::now();
+        while !working() {
+            assert!(started.elapsed() < Duration::from_secs(40), "{turn} dispatched too little:\n{}", a.log());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        eprintln!("{turn} dispatched 1,000 records {} ms after it was ready", started.elapsed().as_millis());
+        a.kill();
+    }
+    let mut a = route.start("a");
+    a.await_ready();
+    route.await_relayed(route.sent(), LIMIT * 2);
+    route.verify();
+    a.stop();
+}
+
+/// Freezes the broker just before a commit request reaches it, for longer than the client waits.
+/// The commit then takes effect without the client ever learning of it. Needs
+/// `CESIUM_TEST_FREEZE`, e.g. `docker kill -s {} kafka-it`, and has to run alone.
+#[cfg(feature = "crashpoints")]
 #[test]
 #[ignore = "freezes the broker"]
 fn commits_without_an_answer_are_settled_from_the_log() {
@@ -226,22 +267,29 @@ fn commits_without_an_answer_are_settled_from_the_log() {
                     kafka.transactions.timeout: PT2S\nkafka.transactions.commit-retry: 1\n\
                     kafka.ingest-consumer.properties: {session.timeout.ms: 45000}\n\
                     kafka.tracker-consumer.properties: {session.timeout.ms: 45000}\n";
-    let route = Route::new(&c, "doubt", 2).with(&settings.replace("BOOT", &c.bootstrap));
-    let mut a = route.start("a");
-    a.await_ready();
-    for round in 0..12 {
-        route.produce(&(0..2_000).map(|i| if i % 2 == 0 { Item::plain(i / 2 % 2) } else { Item::delayed(i / 2 % 2, 50 + i64::from(i) / 4) }).collect::<Vec<_>>());
-        std::thread::sleep(Duration::from_millis(60 + round * 37));
+    for (point, name) in [("I-3", "ingest"), ("D-2", "dispatch")] {
+        let route = Route::new(&c, &format!("doubt-{name}"), 2).with(&settings.replace("BOOT", &c.bootstrap));
+        let mark = std::env::temp_dir().join(format!("{}.held", route.app));
+        let mut a = route.start_with("a", &[("CESIUM_CRASH_POINT", &format!("{point}:3:{}", mark.display()))]);
+        a.await_ready();
+        let mut rounds = 0;
+        while !mark.exists() {
+            assert!(rounds < 600, "never reached {point}");
+            rounds += 1;
+            route.produce(&(0..100).map(|i| if i % 2 == 0 { Item::plain(i / 2 % 2) } else { Item::delayed(i / 2 % 2, 50) }).collect::<Vec<_>>());
+            std::thread::sleep(Duration::from_millis(100));
+        }
         signal("STOP");
-        std::thread::sleep(Duration::from_millis(4_500));
+        std::fs::remove_file(&mark).unwrap();
+        std::thread::sleep(Duration::from_millis(5_000));
         signal("CONT");
-        std::thread::sleep(Duration::from_millis(1_500));
+        route.await_relayed(route.sent(), LIMIT);
+        route.produce(&[Item::plain(0), Item::delayed(1, 500)]);
+        route.await_relayed(route.sent(), LIMIT);
+        route.verify();
+        let (_, metrics) = a.get("/metrics").unwrap();
+        let wanted = format!("cesium_transactions_total{{loop=\"{name}\",result=\"in_doubt\"");
+        assert!(metrics.lines().any(|l| l.starts_with(&wanted)), "every commit was answered, so this proved nothing");
+        a.stop();
     }
-    route.await_relayed(route.sent(), LIMIT * 2);
-    route.verify();
-    let (_, metrics) = a.get("/metrics").unwrap();
-    let unknown: Vec<_> = metrics.lines().filter(|l| l.contains("result=\"in_doubt\"")).collect();
-    println!("{}", unknown.join("\n"));
-    assert!(!unknown.is_empty(), "no commit went unanswered, so this proved nothing");
-    a.stop();
 }

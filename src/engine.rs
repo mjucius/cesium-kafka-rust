@@ -22,6 +22,9 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Smaller sidecars cannot hold the identity header.
 const SIDECAR_MIN: usize = 128;
+/// A loop that has not come round for this long is stuck in a call that ignored its timeout. The
+/// longest honest iteration is a few transaction timeouts, each at most a minute.
+const STUCK: Duration = Duration::from_secs(600);
 const NOTICE: Duration = Duration::from_millis(100);
 
 struct Running {
@@ -77,7 +80,7 @@ pub fn run(config: &Config, health: &Arc<Health>, registry: &Arc<Registry>, stop
     health.started.store(true, Relaxed);
     log::info!("started instance {instance_id} with {}", running.iter().map(|r| r.name).collect::<Vec<_>>().join(" and "));
 
-    let failure = supervise(&outcomes, stop);
+    let failure = supervise(&outcomes, health, stop, STUCK);
     health.stopping.store(true, Relaxed);
     stop.store(true, Relaxed);
     let clean = shut_down(running);
@@ -158,9 +161,24 @@ fn launch(
     Ok(Running { name, thread: thread.map_err(|e| format!("starting a thread: {e}"))? })
 }
 
-/// Waits for a stop request or the first failure.
-fn supervise(outcomes: &Receiver<(&'static str, Result<(), String>)>, stop: &AtomicBool) -> Option<String> {
+/// Waits for a stop request, the first failure, or a loop that no longer comes round.
+fn supervise(
+    outcomes: &Receiver<(&'static str, Result<(), String>)>,
+    health: &Health,
+    stop: &AtomicBool,
+    stuck: Duration,
+) -> Option<String> {
+    // Measured on the monotonic clock, so that setting the wall clock is not taken for a stall.
+    let mut seen: Vec<(i64, Instant)> = health.loops.iter().map(|_| (0, Instant::now())).collect();
     while !stop.load(Relaxed) {
+        for ((name, vitals), last) in health.loops.iter().zip(&mut seen) {
+            let beat = vitals.last_beat_ms.load(Relaxed);
+            if beat != last.0 {
+                *last = (beat, Instant::now());
+            } else if last.1.elapsed() >= stuck {
+                return Some(format!("{name}: no progress for {} s; a call to the Kafka client is stuck", stuck.as_secs()));
+            }
+        }
         match outcomes.recv_timeout(NOTICE) {
             Ok((name, Err(e))) => return Some(format!("{name}: {e}")),
             Ok((name, Ok(()))) if !stop.load(Relaxed) => return Some(format!("{name}: ended without being asked to")),
@@ -225,5 +243,19 @@ fn revalidate_forever(config: &Config, instance_id: &str, facts: &Facts, health:
         let fresh: Vec<Finding> = result.report.0.iter().filter(fresh).filter(|f| f.severity != Severity::Info).cloned().collect();
         log_findings(&fresh);
         known = now;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_loop_that_stops_coming_round_ends_the_process() {
+        let health = Health::new(&Config::sample(""));
+        let (_report, outcomes) = channel();
+        let stop = AtomicBool::new(false);
+        let failure = supervise(&outcomes, &health, &stop, Duration::from_millis(200));
+        assert!(failure.expect("stuck").contains("no progress"));
     }
 }

@@ -234,6 +234,18 @@ pub struct StartupChecks {
 
 pub const RANDOM_INSTANCE_ID: &str = "random";
 
+#[cfg(test)]
+impl Config {
+    /// A valid configuration with `extra` YAML at the top level.
+    pub fn sample(extra: &str) -> Self {
+        let mut nested = String::new();
+        nested.push_str("application-id: app\ninstance-id: i0\nroute:\n  source: {topic: in}\n  destination: {topic: out}\n  dlq: {topic: dead}\n");
+        nested.push_str("  tracker: {bootstrap: CREATE, acl-principal: \"User:cesium\"}\nkafka:\n  properties: {bootstrap.servers: \"k:9092\"}\n");
+        nested.push_str(extra);
+        load("sample", &nested, &Default::default(), 1 << 30).unwrap_or_else(|r| panic!("{}", r.render("sample"))).config
+    }
+}
+
 impl Config {
     pub fn has_role(&self, role: Role) -> bool {
         self.roles.contains(&role)

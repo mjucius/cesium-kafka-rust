@@ -153,7 +153,7 @@ mod tests {
             a.apply(&add(i, 1_000 + i), 5 + i);
         }
         a.apply(&Decoded::Complete { source_offset: 3 }, 105);
-        let cursor = a.cursor(&binding(), 1_024).unwrap();
+        let cursor = a.cursor(&binding(), 300).unwrap();
         assert!(cursor.offset > 5 && cursor.offset < 105, "a small budget carries only the oldest: {}", cursor.offset);
 
         let mut b = Replica::default();

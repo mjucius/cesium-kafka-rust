@@ -2,6 +2,7 @@
 //! failure. Without the `crashpoints` feature this compiles to nothing.
 //!
 //! `CESIUM_CRASH_POINT=D-2:3` aborts the process the third time it reaches point `D-2`.
+//! `CESIUM_CRASH_POINT=D-2:3:/tmp/x` creates that file instead, and goes on once it is gone.
 
 pub const INGEST_BEFORE_BEGIN: &str = "I-1";
 pub const INGEST_AFTER_SENDS: &str = "I-2";
@@ -21,15 +22,23 @@ pub fn point(_: &str) {}
 pub fn point(name: &str) {
     use std::sync::LazyLock;
     use std::sync::atomic::{AtomicU32, Ordering};
-    static ARMED: LazyLock<Option<(String, AtomicU32)>> = LazyLock::new(|| {
+    static ARMED: LazyLock<Option<(String, AtomicU32, Option<String>)>> = LazyLock::new(|| {
         let text = std::env::var(VARIABLE).ok()?;
-        let (name, n) = text.split_once(':').unwrap_or((&text, "1"));
-        Some((name.to_owned(), AtomicU32::new(n.parse().expect("CESIUM_CRASH_POINT=<point>:<count>"))))
+        let mut parts = text.splitn(3, ':');
+        let name = parts.next()?.to_owned();
+        let count = parts.next().unwrap_or("1").parse().expect("CESIUM_CRASH_POINT=<point>:<count>[:<file>]");
+        Some((name, AtomicU32::new(count), parts.next().map(str::to_owned)))
     });
-    if let Some((armed, left)) = &*ARMED {
-        if armed == name && left.fetch_sub(1, Ordering::SeqCst) == 1 {
-            eprintln!("crash point {name}");
-            std::process::abort();
-        }
+    let Some((armed, left, file)) = &*ARMED else { return };
+    if armed != name || left.fetch_sub(1, Ordering::SeqCst) != 1 {
+        return;
+    }
+    let Some(file) = file else {
+        eprintln!("crash point {name}");
+        std::process::abort();
+    };
+    std::fs::write(file, name).expect("writable crash point file");
+    while std::path::Path::new(file).exists() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }

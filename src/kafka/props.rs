@@ -442,6 +442,11 @@ pub fn settings(config: &Config, client: Client, instance_id: &str) -> Settings 
         set("enable.idempotence", "true");
         set("transaction.timeout.ms", &timeout.to_string());
         set("delivery.report.only.error", "true");
+        // When every broker has been unreachable, the default strategy discards the known brokers
+        // but keeps the discarded one as the cached group coordinator. Adding offsets to a
+        // transaction then waits for it forever, whatever the timeout. Bootstrap servers remain
+        // known without it, and a producer that keeps failing is replaced anyway.
+        set("metadata.recovery.strategy", "none");
         // The client refuses timeouts that outlast the transaction.
         for key in ["socket.timeout.ms", "delivery.timeout.ms", "request.timeout.ms"] {
             if let Some(v) = p.get_mut(key)

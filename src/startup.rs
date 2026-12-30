@@ -540,3 +540,235 @@ impl<C: Cluster> Checker<'_, C> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kafka::Offset;
+    use std::cell::RefCell;
+
+    #[derive(Clone)]
+    struct Topic {
+        facts: TopicFacts,
+        configs: Configs,
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        topics: RefCell<BTreeMap<String, Topic>>,
+        broker: Configs,
+        offsets: BTreeMap<String, Vec<Element>>,
+        writers: Option<Vec<String>>,
+        at_time: Vec<i64>,
+        down: bool,
+    }
+
+    fn configs(pairs: &[(&str, &str)]) -> Configs {
+        pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    fn id(n: u8) -> Uuid {
+        Uuid([n; 16])
+    }
+
+    impl Fake {
+        /// A cluster on which the sample configuration passes.
+        fn good() -> Self {
+            let fake = Fake {
+                broker: configs(&[("offsets.retention.minutes", "10080"), ("offset.metadata.max.bytes", "4096")]),
+                writers: Some(vec!["User:cesium".into()]),
+                ..Fake::default()
+            };
+            fake.add("in", 1, 3, &[("retention.ms", "604800000"), ("cleanup.policy", "delete")]);
+            fake.add("out", 2, 3, &[("max.message.bytes", "500000")]);
+            fake.add("dead", 3, 1, &[("retention.ms", "1000"), ("max.message.bytes", "700000")]);
+            let tracker = tracker_configs(&Config::sample(""));
+            let tracker: Vec<(&str, &str)> = tracker.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            fake.add("cesium.app.tracker", 4, 3, &tracker);
+            fake
+        }
+        fn add(&self, name: &str, n: u8, partitions: i32, pairs: &[(&str, &str)]) {
+            let topic = Topic { facts: TopicFacts { id: id(n), partitions }, configs: configs(pairs) };
+            self.topics.borrow_mut().insert(name.into(), topic);
+        }
+        fn set(&self, topic: &str, key: &str, value: &str) {
+            self.topics.borrow_mut().get_mut(topic).unwrap().configs.insert(key.into(), value.into());
+        }
+        fn commit(&mut self, group: &str, topic: &str, offset: Offset) {
+            let e = Element { topic: topic.into(), offset, error: 0 };
+            self.offsets.entry(group.into()).or_default().push(e);
+        }
+    }
+
+    impl Cluster for Fake {
+        fn cluster_id(&self) -> Result<String, Error> {
+            if self.down { Err(Error::from_code(code::TRANSPORT)) } else { Ok("cluster".into()) }
+        }
+        fn describe_topic(&self, topic: &str) -> Result<Option<TopicFacts>, Error> {
+            Ok(self.topics.borrow().get(topic).map(|t| t.facts.clone()))
+        }
+        fn topic_configs(&self, topic: &str) -> Result<Configs, Error> {
+            self.topics.borrow().get(topic).map(|t| t.configs.clone()).ok_or(Error::from_code(code::UNKNOWN_TOPIC_OR_PART))
+        }
+        fn broker_configs(&self) -> Result<Configs, Error> {
+            Ok(self.broker.clone())
+        }
+        fn create_topic(&self, topic: &str, partitions: i32, configs: &[(&str, String)]) -> Result<(), Error> {
+            let pairs: Vec<(&str, &str)> = configs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            self.add(topic, 9, partitions, &pairs);
+            Ok(())
+        }
+        fn group_offsets(&self, group: &str) -> Result<Vec<Element>, Error> {
+            Ok(self.offsets.get(group).map(|v| v.iter().map(|e| Element { topic: e.topic.clone(), offset: e.offset.clone(), error: 0 }).collect()).unwrap_or_default())
+        }
+        fn write_principals(&self, _: &str) -> Result<Vec<String>, Error> {
+            self.writers.clone().ok_or(Error::from_code(code::SECURITY_DISABLED))
+        }
+        fn offsets(&self, _: &str, partitions: i32, spec: Spec) -> Result<Vec<i64>, Error> {
+            Ok(match spec {
+                Spec::Timestamp(_) => self.at_time.clone(),
+                Spec::Earliest => vec![10; partitions as usize],
+                _ => vec![100; partitions as usize],
+            })
+        }
+    }
+
+    fn problems(report: &Report) -> Vec<(Severity, String)> {
+        report.0.iter().filter(|f| f.severity != Severity::Info).map(|f| (f.severity, format!("{}: {}", f.path, f.message))).collect()
+    }
+
+    /// The only error must be at `path` and mention `text`. Without them, there must be none.
+    fn expect(fake: &Fake, extra: &str, path: &str, text: &str) {
+        let (report, facts) = validate(fake, &Config::sample(extra));
+        let errors: Vec<String> = problems(&report).into_iter().filter(|p| p.0 == Severity::Error).map(|p| p.1).collect();
+        if path.is_empty() {
+            assert!(errors.is_empty() && facts.is_some(), "{errors:?}");
+        } else {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].starts_with(&format!("{path}: ")) && errors[0].contains(text), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_sound_cluster_passes_and_yields_the_facts() {
+        let (report, facts) = validate(&Fake::good(), &Config::sample(""));
+        assert!(problems(&report).is_empty(), "{:?}", problems(&report));
+        let facts = facts.unwrap();
+        assert_eq!((facts.partitions, facts.tracker_id, facts.identity.source_topic_id), (3, id(4), id(1)));
+        assert_eq!(facts.max_message_bytes, Some(500_000));
+    }
+
+    #[test]
+    fn a_missing_tracker_is_created_only_if_allowed() {
+        let fake = Fake::good();
+        fake.topics.borrow_mut().remove("cesium.app.tracker");
+        let mut strict = Config::sample("");
+        strict.route.tracker_bootstrap = TrackerBootstrap::Fail;
+        let (report, facts) = validate(&fake, &strict);
+        assert!(report.has_errors() && facts.is_none() && fake.topics.borrow().len() == 3);
+        expect(&fake, "", "", "");
+        assert_eq!(fake.topics.borrow()["cesium.app.tracker"].facts.partitions, 3);
+    }
+
+    #[test]
+    fn settings_that_could_lose_or_repeat_records_are_errors() {
+        let cases = [
+            ("in", "cleanup.policy", "compact,delete", "route.source.topic", "compacted"),
+            ("in", "retention.ms", "86400000", "route.source.topic", "below delay.max plus one hour"),
+            ("in", "retention.bytes", "1000", "startup-checks.size-based-retention", "ACKNOWLEDGED"),
+            ("in", "remote.storage.enable", "true", "startup-checks.size-based-retention", "tiered"),
+            ("cesium.app.tracker", "cleanup.policy", "compact,delete", "route.tracker", "exactly compact"),
+            ("cesium.app.tracker", "delete.retention.ms", "172799999", "route.tracker", "dispatch a record twice"),
+            ("cesium.app.tracker", "min.compaction.lag.ms", "0", "route.tracker", "min.compaction.lag.ms"),
+        ];
+        for (topic, key, value, path, text) in cases {
+            let fake = Fake::good();
+            fake.set(topic, key, value);
+            expect(&fake, "", path, text);
+        }
+        let fake = Fake::good();
+        fake.set("in", "retention.ms", "-1");
+        expect(&fake, "", "", "");
+        fake.set("in", "retention.ms", "1");
+        expect(&fake, "startup-checks: {retention: WARN}\n", "", "");
+        fake.set("in", "retention.bytes", "1");
+        expect(&fake, "startup-checks: {retention: WARN, size-based-retention: ACKNOWLEDGED}\n", "", "");
+    }
+
+    #[test]
+    fn partition_counts_must_fit() {
+        let fake = Fake::good();
+        fake.add("out", 2, 5, &[]);
+        expect(&fake, "", "", "");
+        let mut config = Config::sample("");
+        config.route.partitioning = RelayPartitioning::SourcePartition;
+        let (report, _) = validate(&fake, &config);
+        assert!(report.has_errors() && problems(&report)[0].1.contains("BY_KEY"));
+        let fake = Fake::good();
+        fake.topics.borrow_mut().get_mut("cesium.app.tracker").unwrap().facts.partitions = 2;
+        expect(&fake, "", "route.tracker", "must be equal");
+    }
+
+    const STRICT: &str = "startup-checks: {tracker-acl: FAIL}\n";
+
+    #[test]
+    fn anyone_else_who_can_write_the_tracker_is_an_error() {
+        let mut fake = Fake::good();
+        fake.writers = Some(vec!["User:cesium".into(), "User:*".into()]);
+        expect(&fake, STRICT, "route.tracker.acl-principal", "User:*");
+        expect(&fake, "", "", "");
+        fake.writers = Some(vec![]);
+        expect(&fake, STRICT, "route.tracker.acl-principal", "no ALLOW WRITE");
+        fake.writers = None;
+        expect(&fake, STRICT, "route.tracker.acl-principal", "no authorizer");
+        expect(&fake, "startup-checks: {tracker-acl: SKIP}\n", "", "");
+    }
+
+    #[test]
+    fn offsets_of_another_topic_are_refused() {
+        let mut fake = Fake::good();
+        let blob = |n| Identity { cluster_id: "cluster".into(), source_topic_id: id(n) }.encode();
+        fake.commit("cesium.app.ingest", "in", Offset { partition: 0, offset: 5, metadata: blob(1) });
+        fake.commit("cesium.app.ingest", "other", Offset { partition: 0, offset: 5, metadata: blob(8) });
+        expect(&fake, "", "", "");
+        fake.commit("cesium.app.ingest", "in", Offset { partition: 1, offset: 5, metadata: blob(8) });
+        expect(&fake, "", "route.source.topic", "in-1");
+    }
+
+    #[test]
+    fn broker_limits_are_respected() {
+        let mut fake = Fake::good();
+        fake.broker = configs(&[("offsets.retention.minutes", "10"), ("offset.metadata.max.bytes", "1000")]);
+        let (report, facts) = validate(&fake, &Config::sample("startup-checks: {outage-check: WARN}\n"));
+        assert!(!report.has_errors());
+        assert_eq!(facts.unwrap().sidecar_budget, 1000);
+        assert!(problems(&report).iter().any(|p| p.1.contains("forgets the offsets")));
+        fake.down = true;
+        assert!(validate(&fake, &Config::sample("")).1.is_none());
+    }
+
+    #[test]
+    fn revalidation_notices_replaced_topics_and_old_cursors() {
+        let config = Config::sample("");
+        let mut fake = Fake::good();
+        fake.at_time = vec![50; 3];
+        let facts = validate(&fake, &config).1.unwrap();
+        let again = revalidate(&fake, &config, &facts);
+        assert!(again.identity_change.is_none() && !again.report.has_errors(), "{:?}", problems(&again.report));
+
+        fake.commit("cesium.app.dispatch", "cesium.app.tracker", Offset::new(1, 49));
+        fake.commit("cesium.app.dispatch", "cesium.app.tracker", Offset::new(2, 50));
+        let again = revalidate(&fake, &config, &facts);
+        assert!(problems(&again.report)[0].1.contains("partitions [1]"), "{:?}", problems(&again.report));
+
+        fake.topics.borrow_mut().get_mut("cesium.app.tracker").unwrap().facts.id = id(7);
+        assert!(revalidate(&fake, &config, &facts).identity_change.unwrap().contains("recreated"));
+        fake.topics.borrow_mut().get_mut("in").unwrap().facts.id = id(8);
+        assert!(revalidate(&fake, &config, &facts).identity_change.is_some());
+        // An unreachable cluster is a problem, but not a reason to stop.
+        fake.down = true;
+        fake.topics.borrow_mut().get_mut("cesium.app.tracker").unwrap().facts.id = id(4);
+        let again = revalidate(&fake, &config, &facts);
+        assert!(again.identity_change.is_none() && again.report.has_errors());
+    }
+}
