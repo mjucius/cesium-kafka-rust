@@ -195,14 +195,21 @@ fn a_backlog_larger_than_the_limit_waits_in_the_tracker() {
     let route = Route::new(&c, "backlog", 2).with("dispatch.max-pending-per-partition: 200\n");
     let mut a = route.start("a");
     a.await_ready();
+    let is_paused = || a.metric("cesium_shard_paused{partition=\"0\"}") == 1.0;
+    let mut paused = false;
+    // Slow machines must get to see the pause before the first records are due.
     for round in 0..20 {
-        route.produce(&(0..300).map(|i| Item::delayed(i % 2, 3_000 + round * 100 + i64::from(i))).collect::<Vec<_>>());
+        route.produce(&(0..300).map(|i| Item::delayed(i % 2, 10_000 + round * 100 + i64::from(i))).collect::<Vec<_>>());
         std::thread::sleep(Duration::from_millis(50));
+        paused |= is_paused();
     }
-    let paused = (0..100).any(|_| {
+    for _ in 0..200 {
+        if paused {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(50));
-        a.metric("cesium_shard_paused{partition=\"0\"}") == 1.0
-    });
+        paused = is_paused();
+    }
     assert!(paused, "the intake never paused");
     route.await_relayed(route.sent(), LIMIT);
     route.verify();

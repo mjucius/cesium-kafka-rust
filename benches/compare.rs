@@ -307,12 +307,23 @@ fn pending(cluster: &Cluster, args: &Args, subjects: &[Subject]) {
         limited.0.insert("memory".into(), memory.into());
         for subject in subjects {
             let run = Running::start(subject, &route, &limited);
-            let limit = Duration::from_secs(600);
-            let Some(ready) = run.ready(limit) else {
-                eprintln!("{} with {memory}: {}", subject.name, run.logs());
-                report(&format!("pending-{memory}"), subject, &[("records", n as f64), ("ready_s", f64::NAN)]);
+            // Both report ready while they still replay, so what counts is having every entry.
+            let pending = || run.sum("cesium_store_pending").max(run.sum("cesium_pending_entries"));
+            let (mut held, mut since) = (0.0, Instant::now());
+            while held < n as f64 && since.elapsed() < Duration::from_secs(30) && run.alive() {
+                std::thread::sleep(Duration::from_millis(50));
+                let now = pending();
+                if now > held {
+                    (held, since) = (now, Instant::now());
+                }
+            }
+            let took = since.duration_since(run.started).as_secs_f64();
+            if !run.alive() || held < n as f64 {
+                let state = docker(&["inspect", "-f", "exit code {{.State.ExitCode}}, killed for memory: {{.State.OOMKilled}}", &run.container]);
+                eprintln!("{} with {memory} held at most {held}; running: {}; {state}\n{}", subject.name, run.alive(), run.logs());
+                report(&format!("pending-{memory}"), subject, &[("records", n as f64), ("held", held), ("recovered_s", f64::NAN)]);
                 continue;
-            };
+            }
             let cpu = run.cpu();
             std::thread::sleep(Duration::from_secs(5));
             // What the JVM really needs shows only after a collection.
@@ -325,9 +336,8 @@ fn pending(cluster: &Cluster, args: &Args, subjects: &[Subject]) {
             if used > 0.0 {
                 live = used / 1_048_576.0;
             }
-            let held = run.sum("cesium_store_pending").max(run.sum("cesium_pending_entries"));
             report(&format!("pending-{memory}"), subject, &[
-                ("records", n as f64), ("held", held), ("ready_s", ready.as_secs_f64()), ("cpu_s", cpu), ("rss_mb", rss), ("peak_mb", peak), ("heap_used_mb", live),
+                ("records", n as f64), ("held", held), ("recovered_s", took), ("cpu_s", cpu), ("rss_mb", rss), ("peak_mb", peak), ("heap_used_mb", live),
             ]);
         }
     }
