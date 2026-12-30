@@ -1,7 +1,7 @@
 # Performance compared with the Java version
 
-Measured on 30 December 2026 with version 0.1.0 of this implementation and the Java version as of the
-same day. `benches/compare.rs` contains the benchmark.
+Measured on 30 December 2026 with version 0.1.0 of this implementation. Unless a section says otherwise,
+"Java" is the Java version just before its release 2.2.0. `benches/compare.rs` contains the benchmark.
 
 ## In short
 
@@ -18,7 +18,8 @@ same day. `benches/compare.rs` contains the benchmark.
   wait, Java relays immediate records as fast as Rust and is nearly as punctual up to 20,000 records
   per second. It still needs 1.5 to 7 times the CPU time and about ten times the memory.
 
-Java has caught up in dispatch speed and punctuality [since](#java-after-the-improvements-this-comparison-prompted).
+**Java 2.2.0 has caught up** in dispatch speed and punctuality, because of what this comparison showed.
+[The last comparison](#java-220-after-the-improvements-this-comparison-prompted) has its numbers.
 
 ## How it was measured
 
@@ -137,10 +138,9 @@ loop's first poll may sleep for 30 s (`DEFAULT_MAX_POLL_TIMEOUT`), and partition
 during that poll are only recovered when it returns. With that limit at 500 ms in a test build, Java
 dispatched again after 2.9 s.
 
-## Java after the improvements this comparison prompted
+## Java 2.2.0, after the improvements this comparison prompted
 
-The sections above compare with Java as it was. Later the same day, two steps followed on a branch of
-the Java repository. The first caps the dispatch loop's poll at 500 ms, sets `fetch.max.wait.ms` to 10
+The sections above compare with Java as it was. Two steps followed, and both are part of Java 2.2.0. The first caps the dispatch loop's poll at 500 ms, sets `fetch.max.wait.ms` to 10
 for reading payloads, and treats a rejected timestamp as permanent. The second reads the payloads of
 all partitions at once, plans up to eight batches together and lets tracker intake catch up first.
 
@@ -148,7 +148,7 @@ All versions ran in turns on the same machine, in a faster hour than the runs ab
 this table only. Every version had its default settings. Rates are averages of two or three runs,
 the scattered million and the lateness come from one run each.
 
-| | Java before | After step 1 | After step 2 | Rust |
+| | Java before | After step 1 | After step 2 (2.2.0) | Rust |
 |---|---|---|---|---|
 | Dispatch 1 million due records, in order, per second | 90,000 | 110,000 | 166,000 | 167,000 |
 | Dispatch 300,000 due records, scattered, per second | 14,700 | 80,000 | 116,000 | 127,000 |

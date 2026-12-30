@@ -4,6 +4,16 @@ A delayed-message relay for Apache Kafka with exactly-once delivery. This is the
 of [cesium-kafka](https://github.com/mjucius/cesium-kafka). It keeps the same guarantees, topics,
 headers, configuration file and metrics, and the two can take over from each other.
 
+> **This is an experiment.** It was built to find out what a Rust version could do that the Java version
+> can't. It is tested, but it has no production record, and there is no promise of support or further
+> releases. The Java version is the supported one. What the experiment showed, and how it led to
+> Java 2.2.0, is told in
+> [The Rust experiment](https://github.com/mjucius/cesium-kafka/blob/main/docs/rust-experiment.md).
+
+In short, Rust needs about a quarter of the memory, less than half the CPU time per record, and takes in
+delayed records at about twice the rate. In dispatch speed and punctuality, Java 2.2.0 is its equal.
+[Performance](docs/performance.md) has the numbers.
+
 A producer adds one header to a record:
 
 | Header | Value | Meaning |
@@ -26,6 +36,10 @@ unchanged.
 ## Run it
 
 You need Kafka 4.0 or later, and a source, a destination and a dead-letter topic.
+
+Each [release](https://github.com/mjucius/cesium-kafka-rust/releases) has a Linux binary for x86-64 and
+for ARM64. It needs glibc 2.35 and OpenSSL 3, so Ubuntu 22.04, Debian 12 or later. No container image
+is published; build it from the source:
 
 ```bash
 docker build -t cesium-kafka-rust .

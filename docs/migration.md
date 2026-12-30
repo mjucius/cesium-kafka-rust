@@ -38,7 +38,7 @@ Any other property that librdkafka does not know is an error, so nothing is igno
   and the producers wait up to 5 ms to fill a batch (Java 10 ms).
 * **Backlogs.** When more than one batch is overdue, up to eight batches are planned together and
   dispatched in the order of their source offsets. Records of a large backlog may therefore go out
-  slightly out of due order. None goes out early.
+  slightly out of due order. None goes out early. The Java version does the same since 2.2.0.
 * **Read-ahead.** The memory for reading ahead is shared among the partitions rather than fixed for
   each.
 * **Stuck calls.** If a loop makes no progress for ten minutes, the process exits with code 1.

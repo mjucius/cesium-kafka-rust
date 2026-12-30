@@ -1,0 +1,89 @@
+name: Release
+
+# A push to main whose newest CHANGELOG.md version has no tag yet releases that version, once all CI
+# jobs have passed. Versions below 1.0 are published as pre-releases.
+
+on:
+  push:
+    branches: [main]
+    paths: [CHANGELOG.md]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.decide.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: decide
+        run: |
+          version=$(grep -m1 -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md | tr -d '#[] ')
+          [ -n "$version" ] || { echo "No version in CHANGELOG.md"; exit 0; }
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
+            echo "v$version is already released"; exit 0
+          fi
+          grep -qx "version = \"$version\"" Cargo.toml || { echo "::error::Cargo.toml is not at $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: detect
+    if: needs.detect.outputs.version != ''
+    uses: ./.github/workflows/ci.yml
+
+  binary:
+    needs: detect
+    if: needs.detect.outputs.version != ''
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, target: x86_64 }
+          - { runner: ubuntu-22.04-arm, target: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      NAME: cesium-kafka-rust-${{ needs.detect.outputs.version }}-linux-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++ libssl-dev pkg-config
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked --bin cesium-kafka
+      - run: |
+          mkdir "$NAME"
+          cp target/release/cesium-kafka LICENSE README.md CHANGELOG.md config/cesium-example.yaml "$NAME"
+          "$NAME/cesium-kafka" --version
+          tar czf "$NAME.tar.gz" --owner=0 --group=0 "$NAME"
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    needs: [detect, ci, binary]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read # to download the binaries of this run
+    env:
+      VERSION: ${{ needs.detect.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          mkdir dist
+          for target in x86_64 aarch64; do
+            gh run download "$GITHUB_RUN_ID" --dir dist --name "cesium-kafka-rust-$VERSION-linux-$target"
+          done
+          awk -v v="$VERSION" 'index($0, "## [" v "]") == 1 {on=1; next} /^## \[/ || /^\[[0-9]/ {on=0} on' CHANGELOG.md > notes.md
+          case "$VERSION" in 0.*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "cesium-kafka-rust $VERSION" --notes-file notes.md $pre
