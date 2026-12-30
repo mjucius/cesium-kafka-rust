@@ -7,7 +7,7 @@
 //! what was read ahead for one partition is still there for the next batch.
 
 use crate::kafka::props::Settings;
-use crate::kafka::{Admin, Consumer, Error, Headers, Msg, Offset, PartitionQueue, Polled, Spec, code};
+use crate::kafka::{Admin, Consumer, Error, Headers, Followed, Msg, Offset, PartitionQueue, Polled, Spec, code};
 use crate::logging::Throttle;
 use crate::metrics::{Counter, Gauge, Histogram, Registry};
 use crate::txn::{Failure, is_fatal};
@@ -85,6 +85,7 @@ impl Reader {
 
 struct Lane {
     consumer: Consumer,
+    _topic: Followed,
     readers: HashMap<i32, Reader>,
     /// Reading on is cheaper than jumping over a gap of up to this many bytes.
     gap_bytes: u64,
@@ -101,6 +102,8 @@ const DENSE: usize = 0;
 const SPARSE: usize = 1;
 /// A reader not used for this long is given up, along with what the client has read ahead for it.
 const IDLE: Duration = Duration::from_secs(1);
+/// Worth a debug message.
+const SLOW: Duration = Duration::from_millis(500);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Fetcher {
@@ -130,7 +133,8 @@ impl Fetcher {
             small.properties.insert(key.into(), value.into());
         }
         let lane = |settings: &Settings, gap_bytes| -> Result<Lane, Error> {
-            Ok(Lane { consumer: Consumer::new(settings, false)?, readers: HashMap::new(), gap_bytes })
+            let consumer = Consumer::new(settings, false)?;
+            Ok(Lane { _topic: consumer.follow(topic)?, consumer, readers: HashMap::new(), gap_bytes })
         };
         Ok(Fetcher {
             topic: topic.to_owned(),
@@ -169,7 +173,12 @@ impl Fetcher {
             }
             pass.bytes += second.bytes;
         }
-        self.duration.record_ms(started.elapsed().as_millis() as u64);
+        let took = started.elapsed();
+        if took > SLOW {
+            let missing = pass.results.iter().filter(|r| r.is_none()).count();
+            log::debug!("reading back {} payloads took {} ms; {missing} are missing", wants.len(), took.as_millis());
+        }
+        self.duration.record_ms(took.as_millis() as u64);
         let rest = if pass.bytes >= max_bytes { || Fetched::CarryOver } else { || Fetched::Transient };
         let results: Vec<_> = pass.results.into_iter().map(|r| r.unwrap_or_else(rest)).collect();
         let count = |f: fn(&Fetched) -> bool| results.iter().filter(|r| f(r)).count() as u64;

@@ -100,7 +100,7 @@ impl Running {
     }
 
     fn logs(&self) -> String {
-        let out = Command::new("docker").args(["logs", "--tail", "15", &self.container]).output().unwrap();
+        let out = Command::new("docker").args(["logs", "--tail", "60", &self.container]).output().unwrap();
         format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
     }
 
@@ -179,11 +179,16 @@ fn send(producer: &Producer, topic: &cesium_kafka::kafka::Topic, partitions: i32
         h.add("cesium-deliver-at", at.to_string().as_bytes());
         h
     });
+    // The due time travels in the key, because a record that is already due when ingest gets to it
+    // arrives without the header that states it.
+    let mut key = [0; 16];
+    key[..8].copy_from_slice(&i.to_be_bytes());
+    key[8..].copy_from_slice(&due.unwrap_or(0).to_be_bytes());
     let from = (i * 61 % 4_096) as usize;
     let record = Record {
         topic,
         partition: Some((i % i64::from(partitions)) as i32),
-        key: Some(&i.to_be_bytes()),
+        key: Some(&key),
         value: Some(&pool[from..from + size]),
         timestamp: None,
         headers,
@@ -398,11 +403,12 @@ fn lateness(cluster: &Cluster, route: &Route, n: i64, warm: i64, stop: &AtomicBo
     let (mut out, mut seen) = (Vec::with_capacity(n as usize), 0);
     while seen < n && !stop.load(Relaxed) {
         if let Some(Polled::Message(m)) = consumer.poll(Duration::from_millis(100)) {
-            let headers = m.headers().unwrap().unwrap();
-            let due = headers.iter().find(|(k, _)| *k == c"cesium-scheduled-for").and_then(|(_, v)| v).unwrap();
-            let due: i64 = std::str::from_utf8(due).unwrap().parse().unwrap();
+            let due = i64::from_be_bytes(m.key().unwrap()[8..].try_into().unwrap());
             seen += 1;
             if due >= warm {
+                if std::env::var_os("SHOW_LATE").is_some() && m.timestamp().unwrap() - due > 700 {
+                    eprintln!("late {} ms: partition {} due {due} seen {}", m.timestamp().unwrap() - due, m.partition(), m.timestamp().unwrap());
+                }
                 out.push(m.timestamp().unwrap() - due);
             }
         }

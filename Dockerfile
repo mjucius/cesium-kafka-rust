@@ -9,10 +9,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake g++ make 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 # Builds the dependencies, librdkafka above all, in a layer of their own.
-RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
-    && cargo build --release --locked --bin cesium-kafka && rm -r src
+RUN mkdir src benches && echo 'fn main() {}' | tee src/main.rs > benches/compare.rs && touch src/lib.rs \
+    && cargo build --release --locked --bin cesium-kafka && rm -r src benches/compare.rs
 COPY src src
-RUN touch src/main.rs src/lib.rs && cargo build --release --locked --bin cesium-kafka
+# Cargo wants every target that the manifest names to exist.
+RUN touch benches/compare.rs src/main.rs src/lib.rs && cargo build --release --locked --bin cesium-kafka
 
 # glibc, OpenSSL and CA certificates, without a shell or a package manager. Runs as uid 65532.
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd

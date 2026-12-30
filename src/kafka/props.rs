@@ -28,6 +28,8 @@ const LOCKED: &[(&str, &str)] = &[
     ("key.deserializer", "keys are relayed as raw bytes."),
     ("value.deserializer", "values are relayed as raw bytes."),
     ("plugin.library.paths", "loading code into the relay is not supported."),
+    ("ssl.engine.location", "loading code into the relay is not supported."),
+    ("sasl.kerberos.kinit.cmd", "running another command is not supported. The default one uses sasl.kerberos.keytab and sasl.kerberos.principal."),
     ("interceptor.classes", "loading code into the relay is not supported."),
     ("interceptors", "loading code into the relay is not supported."),
     ("log.queue", "the engine does its own logging."),

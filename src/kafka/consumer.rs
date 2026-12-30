@@ -101,6 +101,19 @@ impl Consumer {
         }
     }
 
+    /// Has the client keep track of a topic's leaders for as long as the result lives. Without this
+    /// it takes up to a second to find them when it starts to read, and it forgets them as soon as
+    /// nothing of the topic is assigned any more.
+    pub fn follow(&self, topic: &str) -> Result<Followed, Error> {
+        let name = CString::new(topic).map_err(|_| Error::new(code::INVALID_ARG, "NUL in a topic name"))?;
+        // SAFETY: live handle and name. A null configuration stands for the client's own.
+        let ptr = unsafe { ffi::rd_kafka_topic_new(self.rk(), name.as_ptr(), std::ptr::null_mut()) };
+        if ptr.is_null() {
+            return Err(Error::from_code(code::INVALID_ARG));
+        }
+        Ok(Followed { ptr, _owner: self.native.clone() })
+    }
+
     fn next_event(&self) -> Option<Polled> {
         self.native.state.events.borrow_mut().pop_front().map(Polled::Rebalance)
     }
@@ -217,6 +230,19 @@ impl Consumer {
 impl Drop for Consumer {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// See [`Consumer::follow`].
+pub struct Followed {
+    ptr: *mut ffi::rd_kafka_topic_t,
+    _owner: Rc<Native<Shared>>,
+}
+
+impl Drop for Followed {
+    fn drop(&mut self) {
+        // SAFETY: owned. The client outlives it.
+        unsafe { ffi::rd_kafka_topic_destroy(self.ptr) };
     }
 }
 

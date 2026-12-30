@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++ libssl-dev pkg-config
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: cargo clippy --release --locked --all-targets --features crashpoints -- -D warnings
+      - run: cargo test --release --locked --features crashpoints --lib
+      - name: Start Kafka
+        run: |
+          docker run -d --name kafka-it -p 9092:9092 -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+            -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+            -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+            -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+            -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092 -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+            -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 apache/kafka:4.3.0
+          timeout 60 sh -c 'until docker exec kafka-it /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list; do sleep 1; done'
+      - name: Broker tests
+        env:
+          CESIUM_TEST_BOOTSTRAP: localhost:9092
+          CESIUM_TEST_KAFKA_BIN: "docker exec -i kafka-it /opt/kafka/bin/"
+        run: cargo test --release --locked --features crashpoints --test broker
+      - name: Broker tests that freeze the broker
+        env:
+          CESIUM_TEST_BOOTSTRAP: localhost:9092
+          CESIUM_TEST_KAFKA_BIN: "docker exec -i kafka-it /opt/kafka/bin/"
+          CESIUM_TEST_FREEZE: "docker kill -s {} kafka-it"
+        run: cargo test --release --locked --features crashpoints --test broker -- --ignored
+
+  image:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t cesium-kafka-rust .
+      - run: docker run --rm --read-only cesium-kafka-rust --version
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit --deny warnings
