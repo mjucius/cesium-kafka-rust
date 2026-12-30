@@ -18,6 +18,8 @@ same day. `benches/compare.rs` contains the benchmark.
   wait, Java relays immediate records as fast as Rust and is nearly as punctual up to 20,000 records
   per second. It still needs 1.5 to 7 times the CPU time and about ten times the memory.
 
+Java has caught up in dispatch speed and punctuality [since](#java-after-the-improvements-this-comparison-prompted).
+
 ## How it was measured
 
 * One virtual machine with four cores and 15 GB. The broker (Kafka 4.3.0, 2 GB heap) and the load
@@ -134,6 +136,36 @@ The Java delay is not the killed instance's open transaction, which is resolved 
 loop's first poll may sleep for 30 s (`DEFAULT_MAX_POLL_TIMEOUT`), and partitions that are assigned
 during that poll are only recovered when it returns. With that limit at 500 ms in a test build, Java
 dispatched again after 2.9 s.
+
+## Java after the improvements this comparison prompted
+
+The sections above compare with Java as it was. Later the same day, two steps followed on a branch of
+the Java repository. The first caps the dispatch loop's poll at 500 ms, sets `fetch.max.wait.ms` to 10
+for reading payloads, and treats a rejected timestamp as permanent. The second reads the payloads of
+all partitions at once, plans up to eight batches together and lets tracker intake catch up first.
+
+All versions ran in turns on the same machine, in a faster hour than the runs above, so compare within
+this table only. Every version had its default settings. Rates are averages of two or three runs,
+the scattered million and the lateness come from one run each.
+
+| | Java before | After step 1 | After step 2 | Rust |
+|---|---|---|---|---|
+| Dispatch 1 million due records, in order, per second | 90,000 | 110,000 | 166,000 | 167,000 |
+| Dispatch 300,000 due records, scattered, per second | 14,700 | 80,000 | 116,000 | 127,000 |
+| Dispatch 1 million due records, scattered, per second | 3,200 (earlier run) | 25,000 | 89,000 | 87,000 |
+| Lateness at 1,000/s, 99 % | 7.5 s | 0.17 s | 0.05 s | 0.07 s |
+| Lateness at 5,000/s, 99 % | 9.2 s | 0.16 s | 0.08 s | 0.10 s |
+| Lateness at 20,000/s, 99 % | 29.7 s | 0.28 s | 0.23 s | 0.24 s |
+| Lateness at 50,000/s, 99 % | 16.4 s | 11.1 s | 0.61 s | 0.62 s |
+| Lateness at 100,000/s, 99 % | 11.8 s | 11.8 s | 10.2 s | 11.5 s |
+| Killed and restarted, until the first record goes out | 32.5 s | 2.8 s | 3.4 s | 1.0 s |
+| Take in delayed records, per second | 265,000 | 283,000 | 286,000 | 655,000 |
+| Relay immediate records, per second | 225,000 | 219,000 | 235,000 | 379,000 |
+| CPU time per record, dispatch in order | 21 µs | 21 µs | 17 µs | 7 µs |
+| Peak memory, dispatch in order | 834 MB | 801 MB | 842 MB | 209 MB |
+
+The changes don't touch ingest; its differences between the Java columns are noise. At 1,000 records
+per second, Java's step 2 uses 0.81 cores instead of 0.59.
 
 ## Run it yourself
 
