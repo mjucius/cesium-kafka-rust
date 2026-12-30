@@ -178,5 +178,7 @@ export CESIUM_TEST_KAFKA_BIN="docker exec -i kafka-it /opt/kafka/bin/"
 cargo bench --bench compare -- rate rate=5000 subjects=rust:cesium-kafka-rust,java:<java image>
 ```
 
+The raw results and the script that runs everything are in [`benches/results`](../benches/results).
+
 The scenarios are `idle`, `ingest`, `dispatch`, `pending`, `rate` and `failover`. The options are
 read at the top of each scenario in `benches/compare.rs`.
