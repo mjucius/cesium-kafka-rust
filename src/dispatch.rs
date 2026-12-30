@@ -47,6 +47,10 @@ pub type RecoveryBoard = Arc<Mutex<Vec<Recovery>>>;
 #[derive(Default)]
 struct Part {
     replica: Replica,
+    /// The client has found the end of the partition, where it waits to be told the real start.
+    /// Moving it any earlier is not safe: a lookup of the end that a seek has overtaken is repeated
+    /// half a second later, and then the client goes to the end after all.
+    parked: bool,
     /// When a transaction last carried this partition's cursor.
     cursor_at: i64,
     penalty_until: i64,
@@ -123,6 +127,8 @@ pub struct Dispatch {
     throttle: Throttle,
     stop: Arc<AtomicBool>,
     parts: BTreeMap<i32, Part>,
+    /// Partitions that were taken away while their intake was paused.
+    left_paused: BTreeSet<i32>,
     /// Batches taken from the index but not dispatched yet. Empty outside of `drain`.
     window: VecDeque<Vec<Entry>>,
     registry: Arc<Registry>,
@@ -183,6 +189,7 @@ impl Dispatch {
             throttle: Throttle::default(),
             stop,
             parts: BTreeMap::new(),
+            left_paused: BTreeSet::new(),
             window: VecDeque::new(),
             counters: Counters {
                 dispatched: records("dispatched"),
@@ -290,9 +297,12 @@ impl Dispatch {
                     taken += 1;
                 }
                 Polled::End(p, offset) => {
-                    if let Some(part) = self.parts.get_mut(&p.partition).filter(|p| p.replica.phase != Phase::Assigned) {
-                        part.replica.advance(offset);
-                        part.note_recovered(p.partition);
+                    if let Some(part) = self.parts.get_mut(&p.partition) {
+                        part.parked = true;
+                        if part.replica.phase != Phase::Assigned {
+                            part.replica.advance(offset);
+                            part.note_recovered(p.partition);
+                        }
                     }
                 }
                 Polled::Rebalance(r) => self.rebalanced(&r)?,
@@ -312,6 +322,7 @@ impl Dispatch {
 
     fn apply(&mut self, m: &Msg) {
         let Some(part) = self.parts.get_mut(&m.partition()) else { return };
+        part.parked = true;
         if part.replica.phase == Phase::Assigned || m.offset() < part.replica.position {
             return;
         }
@@ -378,7 +389,11 @@ impl Dispatch {
         for p in numbers {
             self.forget(p);
             if event == 0 {
-                self.parts.insert(p, Part::default());
+                self.parts.insert(p, Part { cursor_at: now_ms(), ..Part::default() });
+                if self.left_paused.remove(&p) {
+                    // The client remembers a pause from an earlier assignment.
+                    self.consumer.resume(&self.tracker, &[p]).map_err(|e| Failure::of("resuming the tracker", &e))?;
+                }
             } else {
                 for (name, _) in PART_GAUGES {
                     self.registry.remove(name, &[("partition", &p.to_string())]);
@@ -395,13 +410,21 @@ impl Dispatch {
         }
         if let Some(mut part) = self.parts.remove(&partition) {
             self.counters.collect(&mut part);
+            if part.paused {
+                self.left_paused.insert(partition);
+            }
         }
         self.relay.settled(|(p, _)| p == partition);
     }
 
     /// Finds where to start for newly assigned partitions and starts reading them.
     fn resolve(&mut self) -> Result<(), Failure> {
-        let new: Vec<i32> = self.parts.iter().filter(|(_, p)| p.replica.phase == Phase::Assigned).map(|(p, _)| *p).collect();
+        let waiting = |p: &Part| p.replica.phase == Phase::Assigned && !p.parked;
+        if self.parts.values().any(|p| waiting(p) && now_ms() - p.cursor_at > 5_000) {
+            self.throttle.log(-1, format_args!("the broker has not yet told where some tracker partitions end"));
+        }
+        let new = self.parts.iter().filter(|(_, p)| p.replica.phase == Phase::Assigned && p.parked);
+        let new: Vec<i32> = new.map(|(p, _)| *p).collect();
         if new.is_empty() {
             return Ok(());
         }
@@ -453,9 +476,6 @@ impl Dispatch {
             part.note_recovered(*p);
         }
         self.check_budget()?;
-        // A pause from an earlier assignment may still be in force.
-        let ready: Vec<i32> = starts.iter().map(|(p, ..)| *p).collect();
-        self.consumer.resume(&self.tracker, &ready).map_err(|e| Failure::of("resuming the tracker", &e))?;
         self.publish(true);
         Ok(())
     }

@@ -219,6 +219,23 @@ fn a_backlog_larger_than_the_limit_waits_in_the_tracker() {
     a.stop();
 }
 
+/// The tracker consumer waits at the end of its partitions until it knows where to start. The client
+/// repeats a lookup of the end that a seek has overtaken, and then goes there after all.
+#[test]
+fn a_slow_broker_does_not_make_the_start_skip_entries() {
+    let Some(c) = cluster() else { return };
+    let c = support::slow_lookups(&c, Duration::from_secs(1));
+    let route = Route::new(&c, "slow", 2).with("kafka.tracker-consumer.properties: {client.id: slow, session.timeout.ms: 6000}\n");
+    let a = route.start("a");
+    for _ in 0..120 {
+        route.produce(&[Item::delayed(0, 500), Item::delayed(1, 500)]);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    route.await_relayed(route.sent(), Duration::from_secs(30));
+    route.verify();
+    a.stop();
+}
+
 /// Kills one implementation in the middle of its work and lets the other carry on, in both
 /// directions. Needs `CESIUM_TEST_JAVA`, the start script of the Java application.
 #[test]

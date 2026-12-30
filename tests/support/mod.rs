@@ -153,6 +153,58 @@ impl Item {
     }
 }
 
+/// A way to the broker on which offset lookups by clients with the id `slow` take `delay` longer.
+pub fn slow_lookups(cluster: &Cluster, delay: Duration) -> Cluster {
+    const LIST_OFFSETS: [u8; 2] = [0, 2];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (host, broker_port) = cluster.bootstrap.rsplit_once(':').unwrap();
+    let address = |port: u16| [host.as_bytes(), &i32::from(port).to_be_bytes()].concat();
+    let (real, mine) = (address(broker_port.parse().unwrap()), address(port));
+    let bootstrap = cluster.bootstrap.clone();
+    // Passes on whole requests or responses, after `edit` had a look at them.
+    fn relay(mut from: TcpStream, mut to: TcpStream, edit: impl Fn(&mut Vec<u8>)) {
+        let mut size = [0; 4];
+        while from.read_exact(&mut size).is_ok() {
+            let mut body = vec![0; u32::from_be_bytes(size) as usize];
+            if from.read_exact(&mut body).is_err() {
+                break;
+            }
+            edit(&mut body);
+            if to.write_all(&[&size[..], &body].concat()).is_err() {
+                break;
+            }
+        }
+        let _ = (from.shutdown(std::net::Shutdown::Both), to.shutdown(std::net::Shutdown::Both));
+    }
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (client, broker) = (client.unwrap(), TcpStream::connect(&bootstrap).unwrap());
+            let (to_client, from_broker) = (client.try_clone().unwrap(), broker.try_clone().unwrap());
+            let (real, mine) = (real.clone(), mine.clone());
+            std::thread::spawn(move || {
+                relay(client, broker, |request| {
+                    // API key, version, correlation id, client id.
+                    if request.starts_with(&LIST_OFFSETS) && request[8..].starts_with(b"\0\x04slow") {
+                        std::thread::sleep(delay);
+                    }
+                });
+            });
+            std::thread::spawn(move || {
+                // The broker states its own address, which would lead the client past this.
+                relay(from_broker, to_client, |response| {
+                    for at in 0..response.len().saturating_sub(real.len() - 1) {
+                        if response[at..].starts_with(&real) {
+                            response[at..at + real.len()].copy_from_slice(&mine);
+                        }
+                    }
+                });
+            });
+        }
+    });
+    Cluster { bootstrap: format!("{host}:{port}"), bin: cluster.bin.clone() }
+}
+
 /// A set of topics and a configuration of its own.
 pub struct Route {
     pub cluster: Cluster,

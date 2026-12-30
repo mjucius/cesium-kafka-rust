@@ -43,7 +43,8 @@ pub struct Consumer {
 
 impl Consumer {
     /// `assign_at_end`: the caller will seek newly assigned partitions to where they should start.
-    /// They wait at the end meanwhile. Pausing them would be more obvious, but the client takes up
+    /// They wait at the end meanwhile, and must not be moved before a record or `Polled::End` shows
+    /// that they got there: the client repeats a lookup that was overtaken by a seek. Pausing them would be more obvious, but the client takes up
     /// to a second to act on a resume when nothing else is being fetched.
     pub fn new(settings: &Settings, assign_at_end: bool) -> Result<Self, Error> {
         let callbacks = Callbacks { rebalance: Some(on_rebalance), delivery: None };
